@@ -199,6 +199,13 @@ public enum TTS {
                 modelType: resolvedType,
                 pretrained: { try await DiaTTSModel.fromPretrained($0, cache: $1) }
             )
+        case "dramabox", "dramabox-tts", "dramabox_tts":
+            return try await load(
+                source,
+                modelType: resolvedType,
+                pretrained: { try await DramaBoxModel.fromPretrained($0, cache: $1) },
+                local: { modelDir, _ in try await DramaBoxModel.fromModelDirectory(modelDir) }
+            )
         case "echo_tts", "echo":
             return try await load(
                 source,
@@ -583,6 +590,9 @@ public enum TTS {
             || lower.contains("dia-1.6b") || lower.contains("dia-tts") || lower.contains("dia_tts")
         {
             return "dia"
+        }
+        if lower.contains("dramabox") {
+            return "dramabox"
         }
         return nil
     }

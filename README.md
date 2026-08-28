@@ -156,6 +156,7 @@ for try await event in model.generateStream(text: text, parameters: parameters) 
 | Spark-TTS | [Spark-TTS README](Sources/MLXAudioTTS/Models/Spark/README.md) | [mlx-community/Spark-TTS-0.5B-bf16](https://huggingface.co/mlx-community/Spark-TTS-0.5B-bf16) |
 | rumik-oss 1 | [Rumik README](Sources/MLXAudioTTS/Models/Rumik/README.md) | [rumik-ai/rumik-oss-1-mlx-8bit](https://huggingface.co/rumik-ai/rumik-oss-1-mlx-8bit), [4-bit](https://huggingface.co/rumik-ai/rumik-oss-1-mlx-4bit), [BF16](https://huggingface.co/rumik-ai/rumik-oss-1) |
 | Dia | [Dia README](Sources/MLXAudioTTS/Models/Dia/README.md) | [mlx-community/Dia-1.6B](https://huggingface.co/mlx-community/Dia-1.6B) |
+| DramaBox | [DramaBox README](Sources/MLXAudioTTS/Models/DramaBox/README.md) | [mlx-community/ResembleAI-Dramabox](https://huggingface.co/mlx-community/ResembleAI-Dramabox) |
 
 ### STT Models
 
