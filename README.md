@@ -174,7 +174,7 @@ for try await event in model.generateStream(text: text, parameters: parameters) 
 | Voxtral Mini | [Voxtral Mini README](Sources/MLXAudioSTT/Models/Voxtral/README.md) | [mlx-community/Voxtral-Mini-3B-2507-bf16](https://huggingface.co/mlx-community/Voxtral-Mini-3B-2507-bf16) |
 | Voxtral Realtime | [Voxtral README](Sources/MLXAudioSTT/Models/VoxtralRealtime/README.md) | [mlx-community/Voxtral-Mini-4B-Realtime-2602-fp16](https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-fp16) |
 | Cohere Transcribe | [Cohere Transcribe README](Sources/MLXAudioSTT/Models/CohereTranscribe/README.md) | [beshkenadze/cohere-transcribe-03-2026-mlx-fp16](https://huggingface.co/beshkenadze/cohere-transcribe-03-2026-mlx-fp16) |
-| Cohere Transcribe 2 | [Cohere Transcribe 2 README](Sources/MLXAudioSTT/Models/CohereTranscribe2/README.md) | [mlx-community/cohere-transcribe-2.0-8bit](https://huggingface.co/mlx-community/cohere-transcribe-2.0-8bit) |
+| Cohere Transcribe 2 | [Cohere Transcribe 2 README](Sources/MLXAudioSTT/Models/CohereTranscribe2/README.md) | [nativ-community/cohere-transcribe-2.0-8bit](https://huggingface.co/nativ-community/cohere-transcribe-2.0-8bit) |
 | Parakeet | [Parakeet README](Sources/MLXAudioSTT/Models/Parakeet/README.md) | [mlx-community/parakeet-tdt-0.6b-v3](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3) |
 | Parakeet Redux | [Parakeet README](Sources/MLXAudioSTT/Models/Parakeet/README.md) | [moondream/parakeet-redux](https://huggingface.co/moondream/parakeet-redux) |
 | Parakeet Ultra | [Parakeet README](Sources/MLXAudioSTT/Models/Parakeet/README.md) | [moondream/parakeet-ultra](https://huggingface.co/moondream/parakeet-ultra) |

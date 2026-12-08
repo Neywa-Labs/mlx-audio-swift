@@ -1,39 +1,76 @@
 # Cohere Transcribe 2
 
-Swift support for Cohere Transcribe 2 (`cohere_asr_v2`) in `MLXAudioSTT`. It differs from
+Swift support for Cohere Transcribe 2 and Nano (`cohere_asr_v2`) in `MLXAudioSTT`,
+including word timestamps and clean/verbatim transcription. It differs from
 [Cohere Transcribe 03-2026](../CohereTranscribe/README.md): the Conformer encoder uses RoPE and
 RMSNorm, and the decoder has grouped-query self-attention, with q/k RMSNorm throughout.
 
-## Supported Models
+## Checkpoints
 
-- [`mlx-community/cohere-transcribe-2.0-8bit`](https://huggingface.co/mlx-community/cohere-transcribe-2.0-8bit) (2B)
-- [`mlx-community/cohere-transcribe-2.0-nano-8bit`](https://huggingface.co/mlx-community/cohere-transcribe-2.0-nano-8bit)
+Both original Cohere checkpoints and converted MLX checkpoints can be loaded:
+
+- [`CohereLabs/cohere-transcribe-2.0`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (2B)
+- [`CohereLabs/cohere-transcribe-2.0-nano`](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) (450M)
+- [`nativ-community/cohere-transcribe-2.0-8bit`](https://huggingface.co/nativ-community/cohere-transcribe-2.0-8bit)
+- [`nativ-community/cohere-transcribe-2.0-nano-8bit`](https://huggingface.co/nativ-community/cohere-transcribe-2.0-nano-8bit)
+
+The Nativ Community variants use suffixes `bf16`, `4bit`, `5bit`, `6bit`, and `8bit`.
+The two alignment heads remain in float32 for every precision.
 
 Languages: ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh, or `auto` (the default).
 
-## Swift Example
+## Swift
 
 ```swift
 import MLXAudioCore
 import MLXAudioSTT
 
 let (_, audio) = try loadAudioArray(from: audioURL, sampleRate: 16000)
-
-let model = try await CohereTranscribe2Model.fromPretrained("mlx-community/cohere-transcribe-2.0-8bit")
-let output = model.generate(
-    audio: audio,
-    generationParameters: STTGenerateParameters(maxTokens: 1024, temperature: 0, language: "zh")
-)
+let model = try await CohereTranscribe2Model.fromPretrained(
+    "nativ-community/cohere-transcribe-2.0-nano-8bit")
+let parameters = STTGenerateParameters(maxTokens: 1024, temperature: 0, language: "en")
+let options = CohereTranscribe2Options(transcriptMode: .clean, wordTimestamps: true)
+let output = try model.generate(audio: audio, generationParameters: parameters, options: options)
 print(output.text)
+for segment in output.segments ?? [] {
+    for word in segment["words"] as? [[String: Any]] ?? [] {
+        print(word["word"]!, word["start"]!, word["end"]!)
+    }
+}
 ```
 
-`STT.loadModel(modelRepo:)` picks this model from the checkpoint's `model_type`.
-`generateStream` yields the text as it is decoded, then the result.
+`STT.loadModel(modelRepo:)` selects this model from the checkpoint's `model_type`.
+It accepts a repository ID or a local checkpoint directory.
+The standard `generate` method uses verbatim text with timestamps disabled.
+The model-specific overload above throws errors for invalid input or impossible alignment.
 
-## Notes
+`generateStream(audio:generationParameters:options:)` accepts the same controls. It yields
+text as the decoder generates it, followed by a final result containing all segments and word
+times. Word times become available in that final result, after alignment; they are not live
+microphone timestamps.
 
-- Input audio should be mono 16 kHz.
-- Audio longer than 35 s is cut at the quietest 0.1 s in the 5 s before each 35 s mark, and the
-  pieces are transcribed in turn; their text is joined with spaces, or without for Chinese and
-  Japanese.
-- The checkpoints' word-timestamp heads are not loaded: this port transcribes text only.
+## CLI
+
+```sh
+mlx-audio-swift-stt \
+  --model nativ-community/cohere-transcribe-2.0-nano-8bit \
+  --audio recording.wav --output-path transcript --format json \
+  --language en --transcript-mode clean --word-timestamps
+```
+
+Add `--stream` to print text while decoding. The controls are also accepted in
+`--gen-kwargs '{"transcript_mode":"clean","word_timestamps":true}'`.
+JSON output preserves `segments[].words[]` with `word`, `text`, `start`, and `end` fields.
+SRT and VTT use chunk-level segments.
+
+## Audio and alignment
+
+- Input to the Swift API is mono 16 kHz, or channels-last audio that can be averaged to mono.
+  The CLI resamples input files automatically.
+- Audio longer than 35 s is cut at the quietest 0.1 s in the 5 s before each 35 s mark.
+  Chunk text joins with spaces, or without for Chinese and Japanese.
+- Word times are seconds from the beginning of the complete recording, including across chunks.
+  They combine CTC alignment with the model's word-boundary head.
+- Use `.verbatim` to retain the model's verbatim transcription style, or `.clean` for its clean
+  transcription prompt. Both modes support timestamps and automatic language detection.
+- Timestamp requests fail explicitly if the checkpoint lacks alignment heads.

@@ -223,14 +223,21 @@ final class CohereTranscribe2Encoder: Module {
 
     /// Encoder states `[B, T', hidden]` and which of them are valid `[B, T']`.
     func callAsFunction(_ features: MLXArray, lengths: MLXArray) -> (MLXArray, MLXArray) {
+        let (encoded, valid, _) = encode(features, lengths: lengths)
+        return (encoded, valid)
+    }
+
+    func encode(_ features: MLXArray, lengths: MLXArray, capture: Set<Int> = []) -> (MLXArray, MLXArray, [Int: MLXArray]) {
         var (x, lengths) = subsampler(features, lengths: lengths)
         let valid = MLXArray(0 ..< Int32(x.dim(1))).expandedDimensions(axis: 0) .< lengths.expandedDimensions(axis: 1)
-        for layer in layers {
+        var states: [Int: MLXArray] = [:]
+        for (index, layer) in layers.enumerated() {
             x = layer(x, valid: valid)
+            if capture.contains(index) { states[index] = x }
             // Evaluating layer by layer keeps the graph, and peak memory, small on long clips.
             eval(x)
         }
-        return (outNorm(x), valid)
+        return (outNorm(x), valid, states)
     }
 }
 

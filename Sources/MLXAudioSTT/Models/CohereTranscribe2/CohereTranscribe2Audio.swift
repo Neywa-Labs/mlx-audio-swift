@@ -17,16 +17,30 @@ enum CohereTranscribe2Audio {
     static let normalizeEps: Float = 1e-5
 
     static func melFilterbank(numMels: Int) -> MLXArray {
-        melFilters(
-            sampleRate: sampleRate, nFft: nFft, nMels: numMels, fMin: 0,
-            fMax: Float(sampleRate) / 2, norm: "slaney", melScale: .slaney)
+        // Match the reference's float32 MLX operations and double-precision scalar constants.
+        // CPU Float exp/linspace arithmetic can perturb BF16 features and CTC boundaries.
+        let spacing = 200.0 / 3.0
+        let logStep = log(6.4) / 27.0
+        let minLogMel = 1000.0 / spacing
+        let maxMel = minLogMel + log(Double(sampleRate) / 2000) / logStep
+        let mels = MLX.linspace(Float(0), Float(maxMel), count: numMels + 2)
+        let hz = MLX.where(mels .>= Float(minLogMel),
+                           1000 * MLX.exp(Float(logStep) * (mels - Float(minLogMel))), Float(spacing) * mels)
+        let frequencies = MLX.linspace(Float(0), Float(sampleRate / 2), count: nFft / 2 + 1)
+        let differences = hz[1...] - hz[..<(numMels + 1)]
+        let slopes = hz.expandedDimensions(axis: 0) - frequencies.expandedDimensions(axis: 1)
+        let down = -slopes[0..., ..<numMels] / differences[..<numMels]
+        let up = slopes[0..., 2...] / differences[1...]
+        let bank = MLX.maximum(MLXArray(Float(0)), MLX.minimum(down, up))
+        let normalization = 2 / (hz[2...] - hz[..<numMels])
+        return (bank * normalization.expandedDimensions(axis: 0)).T
     }
 
     static func window() -> MLXArray {
         let left = (nFft - winLength) / 2
         return MLX.concatenated([
             MLXArray.zeros([left], type: Float.self),
-            hanningWindow(size: winLength, periodic: false),
+            MLXArray((0..<winLength).map { Float(0.5 * (1 - cos(2 * Double.pi * Double($0) / Double(winLength - 1)))) }),
             MLXArray.zeros([nFft - winLength - left], type: Float.self),
         ])
     }
@@ -43,21 +57,22 @@ enum CohereTranscribe2Audio {
             x = MLX.concatenated([x[0 ..< 1], x[1...] - preemphasis * x[..<(count - 1)]])
         }
         let spectrum = stft(audio: x, window: window(), nFft: nFft, hopLength: hopLength, padMode: .constant)
-        var mel = MLX.log(MLX.matmul(MLX.abs(spectrum).square(), filters) + logGuard)
-        let frames = mel.dim(0)
+        // Keep [mel, time] through normalization, matching the reference's reduction order.
+        var mel = MLX.log(MLX.matmul(filters, MLX.abs(spectrum).square().T) + logGuard)
+        let frames = mel.dim(1)
         let valid = min(count / hopLength, frames)
         if valid > 0 {
-            let head = mel[..<valid]
-            let mean = head.mean(axis: 0, keepDims: true)
+            let head = mel[0..., ..<valid]
+            let mean = head.mean(axis: 1, keepDims: true)
             let variance = valid > 1
-                ? ((head - mean).square().sum(axis: 0, keepDims: true) / Float(valid - 1))
+                ? ((head - mean).square().sum(axis: 1, keepDims: true) / Float(valid - 1))
                 : MLXArray.zeros(like: mean)
             mel = (mel - mean) / (MLX.sqrt(variance) + normalizeEps)
         }
         if valid < frames {
             let keep = MLXArray(0 ..< Int32(frames)) .< Int32(valid)
-            mel = MLX.where(keep.expandedDimensions(axis: 1), mel, MLXArray(Float(0)))
+            mel = MLX.where(keep.expandedDimensions(axis: 0), mel, MLXArray(Float(0)))
         }
-        return (mel.expandedDimensions(axis: 0), valid)
+        return (mel.T.expandedDimensions(axis: 0), valid)
     }
 }

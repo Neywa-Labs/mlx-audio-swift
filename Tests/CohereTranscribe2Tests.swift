@@ -57,6 +57,19 @@ struct CohereTranscribe2Tests {
         #expect(MLX.abs(features[0, valid...]).max().item(Float.self) == 0)
     }
 
+    @Test func frontendMatchesPythonReferenceBeforeBF16Rounding() throws {
+        // Synthetic audio and features from mlx-audio 972abd5 / MLX 0.32.4.
+        // Covers the window, mel-filter precision and reduction layout that affect CTC boundaries.
+        let url = try #require(Bundle.module.url(forResource: "cohere2_frontend", withExtension: "safetensors", subdirectory: "media"))
+        let reference = try MLX.loadArrays(url: url)
+        let (features, valid) = CohereTranscribe2Audio.features(
+            try #require(reference["audio"]), filters: CohereTranscribe2Audio.melFilterbank(numMels: 128))
+        let expected = try #require(reference["features"])
+        #expect(valid == 5)
+        #expect(MLX.abs(features - expected).max().item(Float.self) < 1e-5)
+        #expect(MLX.all(features.asType(.bfloat16) .== expected.asType(.bfloat16)).item(Bool.self))
+    }
+
     @Test func subsamplerLengthsUseFloorDivision() throws {
         let config = try tinyCohere2Config()
         let subsampler = CohereTranscribe2Subsampler(config.encoder)
@@ -120,14 +133,70 @@ struct CohereTranscribe2Tests {
         #expect(CohereTranscribe2Model.join(["Hello", "world"], language: "auto") == "Hello world")
     }
 
-    @Test func sanitizeDropsTheWordTimestampHeads() {
+    @Test func sanitizePreservesFloat32AlignmentHeadsAndMapsOriginalConvolutions() {
         let weights: [String: MLXArray] = [
             "model.decoder.norm.weight": .ones([8]),
-            "word_boundary_head.classifier.weight": .ones([2, 1, 4]),
-            "word_timestamp_head.8.weight": .ones([4, 1, 4]),
+            "aux_ctc.boundary_head.out.weight": .ones([2, 4, 1], dtype: .bfloat16),
+            "aux_ctc.heads.8.net.1.weight": .ones([4, 4, 1], dtype: .bfloat16),
+            "encoder.pre_encode.conv.0.weight": .ones([4, 1, 3, 3]),
+            "preprocessor.featurizer.window": .ones([400]),
             "proj_out.weight": .ones([32, 8]),
         ]
-        #expect(Array(CohereTranscribe2Model.sanitize(weights, tieWordEmbeddings: true).keys) == ["model.decoder.norm.weight"])
+        let output = CohereTranscribe2Model.sanitize(weights, tieWordEmbeddings: true, expectedShapes: [
+            "word_boundary_head.classifier.weight": [2, 1, 4],
+            "word_timestamp_head.8.weight": [4, 1, 4],
+            "model.encoder.subsampler.layers.0.weight": [4, 3, 3, 1],
+        ])
+        #expect(output.count == 4)
+        #expect(output["word_boundary_head.classifier.weight"]?.shape == [2, 1, 4])
+        #expect(output["word_timestamp_head.8.weight"]?.dtype == .float32)
+        #expect(output["model.encoder.subsampler.layers.0.weight"]?.shape == [4, 3, 3, 1])
+    }
+
+    @Test func alignmentConfigurationAndHeadShapes() throws {
+        var config = try tinyCohere2Config()
+        config.alignment = try JSONDecoder().decode(CohereTranscribe2AlignmentConfig.self, from: Data(#"{"word_timestamp_layer":0,"word_boundary_layer":1,"vocab_size":20,"hidden_size":8}"#.utf8))
+        let model = CohereTranscribe2Model(config)
+        let shapes = Dictionary(uniqueKeysWithValues: model.parameters().flattened().map { ($0.0, $0.1.shape) })
+        #expect(shapes["word_timestamp_head.0.weight"] == [20, 1, 16])
+        #expect(shapes["word_boundary_head.subframe_embeddings"] == [8, 8])
+        let features = MLXRandom.normal([1, 81, 16], key: MLXRandom.key(3))
+        let (_, _, states) = model.model.encoder.encode(features, lengths: MLXArray([Int32(80)]), capture: [0, 1])
+        let head = try #require(model.wordBoundaryHead)
+        let boundary = head(try #require(states[1]), features: features[0..., ..<80, 0...])
+        #expect(boundary.shape == [1, 80, 2])
+        #expect(MLX.isNaN(boundary).any().item(Bool.self) == false)
+    }
+
+    @Test func alignmentNormalizationMatchesReference() {
+        #expect(CohereTranscribe2WordAligner.normalizeText("Straße İΣς K ﬃ １２.３!") == "strasse i̇σσ k ffi 12.3")
+        #expect(CohereTranscribe2WordAligner.normalizeText("你好 世界。", language: "zh") == "你好世界")
+        #expect(CohereTranscribe2WordAligner.normalizeText("一.二 ¹.²") == "一二 1.2")
+        #expect(CohereTranscribe2WordAligner.normalizePiece("▁HELLO!") == "▁hello")
+        #expect(CohereTranscribe2WordAligner.normalizePiece("<0xE2>") == "<0xE2>")
+        #expect(CohereTranscribe2WordAligner.normalizePiece("▁!?") == "")
+    }
+
+    @Test func ctcRepeatedLabelsAndTiesMatchReference() throws {
+        let zeros = [Float](repeating: 0, count: 16)
+        let repeated = try CohereTranscribe2WordAligner.ctcSpans(logits: zeros, classes: 4, labels: [1, 1], blank: 3)
+        #expect(repeated.map { [$0.0, $0.1] } == [[0, 1], [2, 3]])
+        let distinct = try CohereTranscribe2WordAligner.ctcSpans(logits: zeros, classes: 4, labels: [1, 2], blank: 3)
+        #expect(distinct.map { [$0.0, $0.1] } == [[0, 1], [1, 2]])
+        #expect(throws: (any Error).self) {
+            try CohereTranscribe2WordAligner.ctcSpans(logits: Array(zeros.prefix(8)), classes: 4, labels: [1, 1], blank: 3)
+        }
+    }
+
+    @Test func boundaryRefinementMatchesReferenceAndRejectsImpossibleDurations() throws {
+        var starts = [Double](repeating: -10, count: 32), ends = starts
+        starts[3] = 0; starts[17] = 0; ends[12] = 0; ends[26] = 0
+        let result = try CohereTranscribe2WordAligner.placeBoundaries(
+            startScores: starts, endScores: ends, anchors: [(0, 8), (16, 24)])
+        #expect(result.map { [$0.0, $0.1] } == [[3, 12], [17, 26]])
+        #expect(throws: (any Error).self) {
+            try CohereTranscribe2WordAligner.placeBoundaries(startScores: [0, 0], endScores: [0, 0], anchors: [(0, 1)])
+        }
     }
 }
 
@@ -139,19 +208,22 @@ struct CohereTranscribe2CheckpointTests {
         let path = try #require(ProcessInfo.processInfo.environment["COHERE_TRANSCRIBE2_MODEL_DIR"])
         let loaded = try await STT.loadModel(modelRepo: path)
         let model = try #require(loaded as? CohereTranscribe2Model)
+        #expect(model.supportsWordTimestamps)
         #expect(try model.promptTokens(language: "en") == [13764, 7, 4, 5, 221, 62])
         #expect(try model.promptTokens(language: "auto") == [13764, 7, 4, 5, 221, 21])
+        #expect(try model.promptTokens(language: "en", transcriptMode: "clean") != model.promptTokens(language: "en"))
 
         let url = try #require(Bundle.module.url(forResource: "multi_speaker", withExtension: "wav", subdirectory: "media"))
         let (_, audio) = try loadAudioArray(from: url, sampleRate: model.sampleRate)
         let parameters = STTGenerateParameters(maxTokens: 512, temperature: 0, topP: 1, language: "en")
-        let output = model.generate(audio: audio, generationParameters: parameters)
+        let options = CohereTranscribe2Options(wordTimestamps: true)
+        let output = try model.generate(audio: audio, generationParameters: parameters, options: options)
         #expect(output.text.contains("This is Diane in New Jersey."))
         #expect(output.text.contains("originally from Chicago"))
 
         var streamed = ""
         var result: STTOutput?
-        for try await event in model.generateStream(audio: audio, generationParameters: parameters) {
+        for try await event in model.generateStream(audio: audio, generationParameters: parameters, options: options) {
             switch event {
             case .token(let token): streamed += token
             case .result(let output): result = output
@@ -160,10 +232,28 @@ struct CohereTranscribe2CheckpointTests {
         }
         #expect(result?.text == output.text)
         #expect(streamed == output.text)
+        let words = try #require(output.segments?.first?["words"] as? [[String: Any]])
+        #expect(!words.isEmpty)
+        let streamedWords = try #require(result?.segments?.first?["words"] as? [[String: Any]])
+        #expect(NSDictionary(dictionary: ["words": words]).isEqual(to: ["words": streamedWords]))
 
         // 90 s: three chunks, cut where the recording repeats.
-        let long = model.generate(audio: MLX.concatenated([audio, audio, audio]), generationParameters: parameters)
+        let long = try model.generate(audio: MLX.concatenated([audio, audio, audio]), generationParameters: parameters, options: options)
         #expect(long.segments?.count == 3)
         #expect(long.text == [output.text, output.text, output.text].joined(separator: " "))
+        for segment in long.segments ?? [] {
+            let start = try #require(segment["start"] as? Double)
+            let end = try #require(segment["end"] as? Double)
+            let words = try #require(segment["words"] as? [[String: Any]])
+            var previousEnd = start
+            for word in words {
+                let wordStart = try #require(word["start"] as? Double)
+                let wordEnd = try #require(word["end"] as? Double)
+                #expect(wordStart >= previousEnd - 0.001)
+                #expect(wordEnd >= wordStart + 0.059)
+                #expect(wordEnd <= end + 0.001)
+                previousEnd = wordEnd
+            }
+        }
     }
 }
