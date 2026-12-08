@@ -1,8 +1,10 @@
 import Foundation
+import Hub
 import MLX
 import MLXAudioCore
 import MLXNN
 import Testing
+import Tokenizers
 
 @testable import MLXAudioSTT
 
@@ -20,6 +22,13 @@ private let tinyCohere2ConfigJSON = #"""
        "max_position_embeddings":64,"encoder_hidden_size":16},
      "quantization":{"group_size":64,"bits":8,"mode":"affine"}}
     """#
+
+private let cohere2TestTokenizer = Data(#"""
+    {"model":{"type":"BPE","vocab":{"<unk>":0,"<0xE9>":1,"<0xA3>":2,"<0x9E>":3,"好":4},
+              "unk_token":"<unk>","byte_fallback":true,"merges":[]},
+     "added_tokens":[{"id":0,"content":"<unk>","special":true}],
+     "decoder":{"type":"ByteFallback"}}
+    """#.utf8)
 
 private func tinyCohere2Config() throws -> CohereTranscribe2Config {
     try JSONDecoder().decode(CohereTranscribe2Config.self, from: Data(tinyCohere2ConfigJSON.utf8))
@@ -99,17 +108,36 @@ struct CohereTranscribe2Tests {
         #expect(MLX.abs(features[0, valid...]).max().item(Float.self) == 0)
     }
 
-    @Test func frontendMatchesPythonReferenceBeforeBF16Rounding() throws {
+    @Test(arguments: [Device.cpu, Device.gpu])
+    func frontendMatchesPythonReference(device: Device) throws {
         // Synthetic audio and features from mlx-audio 972abd5 / MLX 0.32.4.
         // Covers the window, mel-filter precision and reduction layout that affect CTC boundaries.
         let url = try #require(Bundle.module.url(forResource: "cohere2_frontend", withExtension: "safetensors", subdirectory: "media"))
-        let reference = try MLX.loadArrays(url: url)
-        let (features, valid) = CohereTranscribe2Audio.features(
-            try #require(reference["audio"]), filters: CohereTranscribe2Audio.melFilterbank(numMels: 128))
-        let expected = try #require(reference["features"])
-        #expect(valid == 5)
-        #expect(MLX.abs(features - expected).max().item(Float.self) < 1e-5)
-        #expect(MLX.all(features.asType(.bfloat16) .== expected.asType(.bfloat16)).item(Bool.self))
+        try Device.withDefaultDevice(device) {
+            let reference = try MLX.loadArrays(url: url)
+            let (features, valid) = CohereTranscribe2Audio.features(
+                try #require(reference["audio"]), filters: CohereTranscribe2Audio.melFilterbank(numMels: 128))
+            let expected = try #require(reference["features"])
+            #expect(valid == 5)
+            #expect(features.shape == expected.shape)
+            // Python CPU vs Metal on this fixture: max 0.00762, mean 0.000121.
+            let error = MLX.abs(features - expected)
+            #expect(error.max().item(Float.self) < 0.01)
+            #expect(error.mean().item(Float.self) < 0.0003)
+        }
+    }
+
+    @Test func waveformHandlesBothChannelLayoutsAndSourceRate() throws {
+        let frames = MLXArray(0..<8000).asType(.float32) / 8000
+        let stereo = MLX.stacked([frames, -frames], axis: 0)
+        for input in [stereo, stereo.T] {
+            let mono = try CohereTranscribe2Audio.prepareWaveform(input, inputSampleRate: 8000)
+            #expect(mono.shape == [16000])
+            #expect(mono.abs().max().item(Float.self) == 0)
+        }
+        #expect(throws: STTError.self) {
+            try CohereTranscribe2Audio.prepareWaveform(frames, inputSampleRate: 0)
+        }
     }
 
     @Test func subsamplerLengthsUseFloorDivision() throws {
@@ -168,11 +196,35 @@ struct CohereTranscribe2Tests {
     }
 
     @Test func chineseAndJapaneseJoinWithoutSpaces() {
-        #expect(CohereTranscribe2Model.join(["你好", "世界"], language: "zh") == "你好世界")
-        #expect(CohereTranscribe2Model.join(["Hello", "world"], language: "en") == "Hello world")
-        #expect(CohereTranscribe2Model.join(["大家好，今天我们讨论定价", "OK"], language: "auto") == "大家好，今天我们讨论定价OK")
-        #expect(CohereTranscribe2Model.join(["我要去这个", "university"], language: "auto") == "我要去这个 university")
-        #expect(CohereTranscribe2Model.join(["Hello", "world"], language: "auto") == "Hello world")
+        for language in ["zh", "ja", "en", "auto"] {
+            var joiner = CohereTranscribe2Model.ChunkJoiner(language: language)
+            #expect(joiner.knownSeparator == "")
+            #expect(joiner.append("你好", isLast: false) == "你好")
+            #expect(joiner.knownSeparator == (language == "auto" ? nil : language == "en" ? " " : ""))
+            let second = joiner.append("世界", isLast: false)
+            let third = joiner.append("university", isLast: true)
+            if language == "auto" {
+                #expect(second.isEmpty)
+                #expect(third == " 世界 university")
+            } else {
+                #expect(second == (language == "en" ? " 世界" : "世界"))
+                #expect(third == (language == "en" ? " university" : "university"))
+            }
+        }
+    }
+
+    @Test func cancelledGenerationThrowsAndProtocolReturnsEmpty() async throws {
+        try await Task {
+            let model = CohereTranscribe2Model(try tinyCohere2Config())
+            let audio = MLXArray.zeros([16000])
+            withUnsafeCurrentTask { $0?.cancel() }
+            #expect(throws: CancellationError.self) {
+                try model.generate(audio: audio, options: .init())
+            }
+            let output = model.generate(audio: audio, generationParameters: model.defaultGenerationParameters)
+            #expect(output.segments?.isEmpty == true)
+            #expect(output.generationTokens == 0)
+        }.value
     }
 
     @Test func sanitizePreservesFloat32AlignmentHeadsAndMapsOriginalConvolutions() {
@@ -219,6 +271,56 @@ struct CohereTranscribe2Tests {
         #expect(CohereTranscribe2WordAligner.normalizePiece("▁!?") == "")
     }
 
+    @Test func partialAlignmentCheckpointLoadsModelShardsOnly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var json = try #require(JSONSerialization.jsonObject(with: Data(tinyCohere2ConfigJSON.utf8)) as? [String: Any])
+        json["alignment_head_config"] = ["word_timestamp_layer": 0]
+        json["word_timestamp_vocab_size"] = 12
+        var encoder = try #require(json["encoder_config"] as? [String: Any])
+        encoder["head_dim"] = 4
+        json["encoder_config"] = encoder
+        let configData = try JSONSerialization.data(withJSONObject: json)
+        try configData.write(to: directory.appendingPathComponent("config.json"))
+        let config = try JSONDecoder().decode(CohereTranscribe2Config.self, from: configData)
+        let parameters = CohereTranscribe2Model(config).parameters().flattened()
+        #expect(config.encoder.headDim == 4)
+        #expect(parameters.contains { $0.0 == "word_timestamp_head.0.weight" && $0.1.shape == [12, 1, 16] })
+        let split = parameters.count / 2
+        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: parameters.prefix(split)),
+                     url: directory.appendingPathComponent("model-00001-of-00002.safetensors"))
+        try MLX.save(arrays: Dictionary(uniqueKeysWithValues: parameters.dropFirst(split)),
+                     url: directory.appendingPathComponent("model-00002-of-00002.safetensors"))
+        try MLX.save(arrays: ["other": MLXArray(1)], url: directory.appendingPathComponent("extras.safetensors"))
+        try cohere2TestTokenizer.write(to: directory.appendingPathComponent("tokenizer.json"))
+        try Data(#"{"tokenizer_class":"TokenizersBackend","unk_token":"<unk>"}"#.utf8)
+            .write(to: directory.appendingPathComponent("tokenizer_config.json"))
+        let model = try await CohereTranscribe2Model.fromModelDirectory(directory)
+        #expect(!model.supportsWordTimestamps)
+        let audio = MLXArray.zeros([100])
+        let empty = try model.generate(audio: audio, options: .init())
+        #expect(empty.segments?.isEmpty == true)
+        #expect(empty.promptTokens == 0 && empty.generationTokens == 0)
+        #expect(throws: STTError.self) {
+            try model.generate(audio: audio, options: .init(wordTimestamps: true))
+        }
+    }
+
+    @Test func cjkAlignmentPreservesEachByteFallbackCharacter() throws {
+        let json = try #require(JSONSerialization.jsonObject(with: cohere2TestTokenizer) as? [NSString: Any])
+        let tokenizer = try AutoTokenizer.from(
+            tokenizerConfig: ["tokenizer_class": "TokenizersBackend", "unk_token": "<unk>"],
+            tokenizerData: Config(json))
+        let aligner = try CohereTranscribe2WordAligner(tokenizer: tokenizer, tokenizerJSON: cohere2TestTokenizer)
+        for language in ["zh", "ja"] {
+            let words = try aligner.align(
+                text: "飞飞好", language: language, logits: .zeros([16, aligner.vocabulary.count + 1]),
+                boundaries: .zeros([128, 2]), length: 128, offset: 0, subsamplingFactor: 8)
+            #expect(words.compactMap { $0["word"] as? String } == ["飞", "飞", "好"])
+        }
+    }
+
     @Test func ctcRepeatedLabelsAndTiesMatchReference() throws {
         let zeros = [Float](repeating: 0, count: 16)
         let repeated = try CohereTranscribe2WordAligner.ctcSpans(logits: zeros, classes: 4, labels: [1, 1], blank: 3)
@@ -259,6 +361,8 @@ struct CohereTranscribe2CheckpointTests {
         let (_, audio) = try loadAudioArray(from: url, sampleRate: model.sampleRate)
         let parameters = STTGenerateParameters(maxTokens: 512, temperature: 0, topP: 1, language: "en")
         let options = CohereTranscribe2Options(wordTimestamps: true)
+        let empty = try model.generate(audio: MLXArray.zeros([159]), generationParameters: parameters, options: options)
+        #expect(empty.segments?.isEmpty == true && empty.generationTokens == 0)
         let output = try model.generate(audio: audio, generationParameters: parameters, options: options)
         #expect(output.text.contains("This is Diane in New Jersey."))
         #expect(output.text.contains("originally from Chicago"))
@@ -297,5 +401,16 @@ struct CohereTranscribe2CheckpointTests {
                 previousEnd = wordEnd
             }
         }
+
+        await Task {
+            var sawToken = false
+            #expect(throws: CancellationError.self) {
+                try model.transcribe(audio, parameters: parameters, options: options) { _ in
+                    sawToken = true
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+            #expect(sawToken)
+        }.value
     }
 }

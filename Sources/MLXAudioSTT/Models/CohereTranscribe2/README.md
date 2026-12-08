@@ -43,11 +43,13 @@ for segment in output.segments ?? [] {
 It accepts a repository ID or a local checkpoint directory.
 The standard `generate` method uses verbatim text with timestamps disabled.
 The model-specific overload above throws errors for invalid input or impossible alignment.
+It throws `CancellationError` when cancelled. The nonthrowing protocol method returns an
+empty result on cancellation. Audio shorter than one 10 ms feature frame produces an empty transcript.
 
-`generateStream(audio:generationParameters:options:)` accepts the same controls. It yields
-text as the decoder generates it, followed by a final result containing all segments and word
-times. Word times become available in that final result, after alignment; they are not live
-microphone timestamps.
+`generateStream(audio:generationParameters:options:)` accepts the same controls. It streams
+tokens for an explicit language and for the first chunk in `auto` mode. For longer recordings
+in `auto` mode, it emits the remaining chunks together once the entire transcript determines
+their separator, matching Python. The final result contains all segments and word times.
 
 ## CLI
 
@@ -77,10 +79,14 @@ SRT and VTT use chunk-level segments.
 
 ## Audio and alignment
 
-- Input to the Swift API is mono 16 kHz, or channels-last audio that can be averaged to mono.
-  The CLI resamples input files automatically.
+- Waveform arrays default to 16 kHz. Set `CohereTranscribe2Options(inputSampleRate:)` to
+  resample other rates. Both channels-last audio and channels-first audio with up to eight
+  channels are downmixed to mono. The CLI resamples input files automatically.
 - Audio longer than 35 s is cut at the quietest 0.1 s in the 5 s before each 35 s mark.
-  Chunk text joins with spaces, or without for Chinese and Japanese.
+  `maxTokens` applies to each chunk. Chunk text joins without spaces for Chinese and Japanese.
+  In `auto` mode Swift commits each separator once, using the majority script through that
+  chunk. Python chooses one separator after decoding the whole recording. Earlier spaces can
+  therefore differ on recordings whose majority script changes after the second chunk.
 - Word times are seconds from the beginning of the complete recording, including across chunks.
   They combine CTC alignment with the model's word-boundary head.
 - Use `.verbatim` to retain the model's verbatim transcription style, or `.clean` for its clean

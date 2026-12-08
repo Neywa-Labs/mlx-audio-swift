@@ -18,12 +18,13 @@ public struct CohereTranscribe2EncoderConfig: Decodable, Sendable {
     public var subsamplingConvStride: Int
     public var numMelBins: Int
 
-    public var headDim: Int { hiddenSize / numAttentionHeads }
+    public var headDim: Int
 
     enum CodingKeys: String, CodingKey {
         case hiddenSize = "hidden_size"
         case numHiddenLayers = "num_hidden_layers"
         case numAttentionHeads = "num_attention_heads"
+        case headDim = "head_dim"
         case intermediateSize = "intermediate_size"
         case attentionBias = "attention_bias"
         case mlpBias = "mlp_bias"
@@ -43,6 +44,7 @@ public struct CohereTranscribe2EncoderConfig: Decodable, Sendable {
         hiddenSize = try c.decode(Int.self, forKey: .hiddenSize)
         numHiddenLayers = try c.decode(Int.self, forKey: .numHiddenLayers)
         numAttentionHeads = try c.decode(Int.self, forKey: .numAttentionHeads)
+        headDim = try c.decodeIfPresent(Int.self, forKey: .headDim) ?? hiddenSize / numAttentionHeads
         intermediateSize = try c.decode(Int.self, forKey: .intermediateSize)
         attentionBias = try c.decodeIfPresent(Bool.self, forKey: .attentionBias) ?? false
         mlpBias = try c.decodeIfPresent(Bool.self, forKey: .mlpBias) ?? true
@@ -116,9 +118,9 @@ struct CohereTranscribe2RopeParameters: Decodable, Sendable {
 }
 
 public struct CohereTranscribe2AlignmentConfig: Decodable, Sendable {
-    public var timestampLayer: Int
-    public var vocabSize: Int
-    public var boundaryLayer: Int
+    public var timestampLayer: Int?
+    public var vocabSize: Int?
+    public var boundaryLayer: Int?
     public var hiddenSize: Int
     public var kernelSize: Int
     public var dilations: [Int]
@@ -129,20 +131,25 @@ public struct CohereTranscribe2AlignmentConfig: Decodable, Sendable {
         case kernelSize = "kernel_size", dilations = "word_boundary_dilations"
     }
 
-    init(timestampLayer: Int, vocabSize: Int, boundaryLayer: Int, hiddenSize: Int = 256,
-         kernelSize: Int = 5, dilations: [Int] = [1, 2, 4, 8]) {
-        self.timestampLayer = timestampLayer; self.vocabSize = vocabSize; self.boundaryLayer = boundaryLayer
-        self.hiddenSize = hiddenSize; self.kernelSize = kernelSize; self.dilations = dilations
+    public init(from decoder: Swift.Decoder) throws {
+        try self.init(decoder.container(keyedBy: CodingKeys.self), legacy: nil)
     }
 
-    public init(from decoder: Swift.Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        timestampLayer = try c.decode(Int.self, forKey: .timestampLayer)
-        vocabSize = try c.decode(Int.self, forKey: .vocabSize)
-        boundaryLayer = try c.decode(Int.self, forKey: .boundaryLayer)
-        hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 256
-        kernelSize = try c.decodeIfPresent(Int.self, forKey: .kernelSize) ?? 5
-        dilations = try c.decodeIfPresent([Int].self, forKey: .dilations) ?? [1, 2, 4, 8]
+    fileprivate init(_ nested: KeyedDecodingContainer<CodingKeys>?,
+                     legacy: KeyedDecodingContainer<CohereTranscribe2Config.CodingKeys>?) throws {
+        func value<T: Decodable>(_ type: T.Type, _ key: CodingKeys,
+                                 _ legacyKey: CohereTranscribe2Config.CodingKeys) throws -> T? {
+            try nested?.decodeIfPresent(type, forKey: key) ?? legacy?.decodeIfPresent(type, forKey: legacyKey)
+        }
+        timestampLayer = try value(Int.self, .timestampLayer, .timestampLayer)
+        vocabSize = try value(Int.self, .vocabSize, .timestampVocabSize)
+        boundaryLayer = try value(Int.self, .boundaryLayer, .boundaryLayer)
+        hiddenSize = try value(Int.self, .hiddenSize, .boundaryHiddenSize) ?? 256
+        kernelSize = try value(Int.self, .kernelSize, .boundaryKernelSize) ?? 5
+        dilations = try value([Int].self, .dilations, .boundaryDilations) ?? [1, 2, 4, 8]
+        if timestampLayer != nil && (vocabSize ?? 0) < 1 {
+            throw STTError.invalidInput("The word timestamp head requires a positive vocabulary size")
+        }
     }
 }
 
@@ -182,15 +189,11 @@ public struct CohereTranscribe2Config: Decodable, Sendable {
         encoder = try c.decode(CohereTranscribe2EncoderConfig.self, forKey: .encoder)
         self.decoder = try c.decode(CohereTranscribe2DecoderConfig.self, forKey: .decoder)
         perLayerQuantization = (try? BaseConfiguration(from: decoder))?.perLayerQuantization
-        alignment = try c.decodeIfPresent(CohereTranscribe2AlignmentConfig.self, forKey: .alignment)
-        if alignment == nil, let layer = try c.decodeIfPresent(Int.self, forKey: .timestampLayer),
-           let vocabulary = try c.decodeIfPresent(Int.self, forKey: .timestampVocabSize),
-           let boundary = try c.decodeIfPresent(Int.self, forKey: .boundaryLayer) {
-            alignment = CohereTranscribe2AlignmentConfig(
-                timestampLayer: layer, vocabSize: vocabulary, boundaryLayer: boundary,
-                hiddenSize: try c.decodeIfPresent(Int.self, forKey: .boundaryHiddenSize) ?? 256,
-                kernelSize: try c.decodeIfPresent(Int.self, forKey: .boundaryKernelSize) ?? 5,
-                dilations: try c.decodeIfPresent([Int].self, forKey: .boundaryDilations) ?? [1, 2, 4, 8])
+        var nested: KeyedDecodingContainer<CohereTranscribe2AlignmentConfig.CodingKeys>?
+        if c.contains(.alignment), try !c.decodeNil(forKey: .alignment) {
+            nested = try c.nestedContainer(keyedBy: CohereTranscribe2AlignmentConfig.CodingKeys.self, forKey: .alignment)
         }
+        let heads = try CohereTranscribe2AlignmentConfig(nested, legacy: c)
+        alignment = heads.timestampLayer == nil && heads.boundaryLayer == nil ? nil : heads
     }
 }

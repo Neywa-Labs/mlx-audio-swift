@@ -121,7 +121,7 @@ public enum STT {
             return try await VoxtralRealtimeModel.fromPretrained(modelRepo, cache: cache)
         case "cohere_asr_v2":
             if let directory { return try await CohereTranscribe2Model.fromModelDirectory(directory) }
-            return try await CohereTranscribe2Model.fromPretrained(modelRepo, cache: cache)
+            return try await CohereTranscribe2Model.fromPretrained(modelRepo, hfToken: hfToken, cache: cache)
         case "cohere_asr", "cohere":
             if let directory { return try CohereTranscribeModel.fromDirectory(directory) }
             return try await CohereTranscribeModel.fromPretrained(modelRepo, cache: cache)

@@ -57,14 +57,23 @@ enum CohereTranscribe2AudioMath {
             outputShapes: [input.shape], outputDTypes: [.float32])[0]
     }
 
-    static func log(_ input: MLXArray) -> MLXArray { apply(input, operation: 0) }
-    static func sqrt(_ input: MLXArray) -> MLXArray { apply(input, operation: 1) }
-    static func powerOfTwo(_ input: MLXArray) -> MLXArray { apply(input, operation: 2) }
+    static func log(_ input: MLXArray) -> MLXArray {
+        Device.defaultDevice() == .gpu ? apply(input, operation: 0) : MLX.log(input)
+    }
+
+    static func sqrt(_ input: MLXArray) -> MLXArray {
+        Device.defaultDevice() == .gpu ? apply(input, operation: 1) : MLX.sqrt(input)
+    }
+
+    static func powerOfTwo(_ input: MLXArray) -> MLXArray {
+        Device.defaultDevice() == .gpu ? apply(input, operation: 2) : MLX.pow(input, Float(2))
+    }
 
     static func normal(count: Int) -> MLXArray {
+        let key = MLXRandom.key(UInt64(count))
+        guard Device.defaultDevice() == .gpu else { return MLXRandom.normal([count], key: key) }
         // The same Threefry uniform samples and inverse-erf transform as MLXRandom.normal.
-        let uniform = MLXRandom.uniform(Float(-1).nextUp ..< Float(1), [count],
-                                        key: MLXRandom.key(UInt64(count)))
+        let uniform = MLXRandom.uniform(Float(-1).nextUp ..< Float(1), [count], key: key)
         return Float(Double(2).squareRoot()) * apply(uniform, operation: 3)
     }
 }

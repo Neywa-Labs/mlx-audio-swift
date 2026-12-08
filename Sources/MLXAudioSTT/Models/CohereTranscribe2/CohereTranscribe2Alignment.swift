@@ -105,8 +105,15 @@ struct CohereTranscribe2WordAligner {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func fallbackByte(_ piece: String) -> UInt8? {
+        guard piece.utf8.count == 6, piece.hasPrefix("<0x"), piece.hasSuffix(">") else { return nil }
+        let digits = piece.dropFirst(3).dropLast()
+        guard digits.allSatisfy(\.isHexDigit) else { return nil }
+        return UInt8(digits, radix: 16)
+    }
+
     static func normalizePiece(_ piece: String) -> String {
-        if piece.range(of: #"^<0x[0-9A-Fa-f]{2}>$"#, options: .regularExpression) != nil { return piece }
+        if fallbackByte(piece) != nil { return piece }
         let prefix = piece.hasPrefix("▁") ? "▁" : ""
         let body = normalizeText(String(piece.dropFirst(prefix.count)), keepSpaces: false)
         return body.isEmpty ? "" : prefix + body
@@ -207,7 +214,15 @@ struct CohereTranscribe2WordAligner {
         var groups: [[Int]] = []
         for id in ids {
             let piece = tokenizer.convertIdToToken(id) ?? ""
-            if language == "zh" || language == "ja" || groups.isEmpty || piece.hasPrefix("▁") { groups.append([id]) }
+            let startsWord: Bool
+            if language == "zh" || language == "ja" {
+                // The tokenizer emits one or more UTF-8 bytes for out-of-vocabulary characters.
+                // A continuation byte belongs to the same character as its leading byte.
+                startsWord = Self.fallbackByte(piece).map { $0 & 0xC0 != 0x80 } ?? true
+            } else {
+                startsWord = piece.hasPrefix("▁")
+            }
+            if groups.isEmpty || startsWord { groups.append([id]) }
             else { groups[groups.count - 1].append(id) }
         }
         var words: [(String, [Int])] = []

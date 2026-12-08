@@ -16,6 +16,20 @@ enum CohereTranscribe2Audio {
     static let logGuard: Float = pow(2, -24)
     static let normalizeEps: Float = 1e-5
 
+    static func prepareWaveform(_ audio: MLXArray, inputSampleRate: Int) throws -> MLXArray {
+        guard inputSampleRate > 0 else { throw STTError.invalidInput("Input sample rate must be positive") }
+        guard audio.ndim == 1 || audio.ndim == 2 else { throw STTError.invalidInput("Expected a mono or multichannel waveform") }
+        if audio.size == 0 { return MLXArray([Float]()) }
+        var waveform = audio.asType(.float32)
+        if waveform.ndim == 2 {
+            // The Python frontend recognizes [channels, samples] for up to eight channels.
+            let channelsFirst = waveform.dim(0) <= 8 && waveform.dim(1) > waveform.dim(0)
+            waveform = waveform.mean(axis: channelsFirst ? 0 : 1)
+        }
+        guard inputSampleRate != sampleRate else { return waveform }
+        return try resampleAudio(waveform, from: inputSampleRate, to: sampleRate)
+    }
+
     static func melFilterbank(numMels: Int) -> MLXArray {
         // Match the reference's float32 MLX operations and double-precision scalar constants.
         // CPU Float exp/linspace arithmetic can perturb BF16 features and CTC boundaries.

@@ -9,10 +9,14 @@ public struct CohereTranscribe2Options: Sendable {
     public enum TranscriptMode: String, Sendable { case verbatim, clean }
     public var transcriptMode: TranscriptMode
     public var wordTimestamps: Bool
+    /// Sample rate of the input waveform, in Hz.
+    public var inputSampleRate: Int
 
-    public init(transcriptMode: TranscriptMode = .verbatim, wordTimestamps: Bool = false) {
+    public init(transcriptMode: TranscriptMode = .verbatim, wordTimestamps: Bool = false,
+                inputSampleRate: Int = 16_000) {
         self.transcriptMode = transcriptMode
         self.wordTimestamps = wordTimestamps
+        self.inputSampleRate = inputSampleRate
     }
 }
 
@@ -45,12 +49,14 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
     public init(_ config: CohereTranscribe2Config) {
         self.config = config
         _model.wrappedValue = CohereTranscribe2Backbone(config)
-        if let alignment = config.alignment {
-            _wordTimestampHead.wrappedValue = Array(repeating: nil, count: alignment.timestampLayer) + [Conv1d(
-                inputChannels: config.encoder.hiddenSize, outputChannels: alignment.vocabSize, kernelSize: 1)]
-            _wordBoundaryHead.wrappedValue = CohereTranscribe2BoundaryHead(config, alignment: alignment)
+        if let layer = config.alignment?.timestampLayer, let vocabSize = config.alignment?.vocabSize {
+            _wordTimestampHead.wrappedValue = Array(repeating: nil, count: layer) + [Conv1d(
+                inputChannels: config.encoder.hiddenSize, outputChannels: vocabSize, kernelSize: 1)]
         } else {
             _wordTimestampHead.wrappedValue = []
+        }
+        if let alignment = config.alignment, alignment.boundaryLayer != nil {
+            _wordBoundaryHead.wrappedValue = CohereTranscribe2BoundaryHead(config, alignment: alignment)
         }
         if !config.tieWordEmbeddings {
             _projOut.wrappedValue = Linear(config.decoder.hiddenSize, config.vocabSize, bias: false)
@@ -62,6 +68,8 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
     public func generate(audio: MLXArray, generationParameters: STTGenerateParameters) -> STTOutput {
         do {
             return try transcribe(audio, parameters: generationParameters, options: .init(), emit: nil)
+        } catch is CancellationError {
+            return STTOutput(text: "", segments: [], language: generationParameters.language)
         } catch {
             preconditionFailure(error.localizedDescription)
         }
@@ -116,50 +124,63 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         _ audio: MLXArray, parameters p: STTGenerateParameters, options: CohereTranscribe2Options = .init(),
         emit: ((String) -> Void)?
     ) throws -> STTOutput {
+        try Task.checkCancellation()
         guard let tokenizer else { throw STTError.modelNotInitialized("Cohere Transcribe 2 tokenizer is not loaded") }
         guard p.maxTokens > 0 else { throw STTError.invalidInput("maxTokens must be positive") }
         if options.wordTimestamps && !supportsWordTimestamps {
             throw STTError.invalidInput("This checkpoint does not contain word timestamp heads")
         }
-        guard audio.ndim == 1 || audio.ndim == 2 else { throw STTError.invalidInput("Expected mono or channels-last audio") }
         let start = Date()
-        let waveform = (audio.ndim > 1 ? audio.mean(axis: -1) : audio).asType(.float32)
+        let waveform = try CohereTranscribe2Audio.prepareWaveform(audio, inputSampleRate: options.inputSampleRate)
+        try Task.checkCancellation()
+        guard waveform.size >= CohereTranscribe2Audio.hopLength else {
+            return STTOutput(text: "", segments: [], language: p.language)
+        }
         let language = (p.language ?? "auto").lowercased()
         let prompt = try promptTokens(language: language, transcriptMode: options.transcriptMode.rawValue)
         let budget = min(p.maxTokens, config.decoder.maxPositionEmbeddings - prompt.count)
+        guard budget > 0 else { throw STTError.invalidInput("Decoder context is too short for the prompt") }
         let sampler: any LogitSampler = p.temperature == 0
             ? ArgMaxSampler() : TopPSampler(temperature: p.temperature, topP: p.topP, topK: p.topK)
 
-        var texts: [String] = []
+        var transcript = ""
+        var joiner = ChunkJoiner(language: language)
         var segments: [[String: Any]] = []
         var generated = 0
-        var emitted = ""
         let total = waveform.dim(0)
         var position = 0
-        while position < total && !Task.isCancelled {
+        while position < total {
+            try Task.checkCancellation()
             let end = Self.chunkEnd(waveform, from: position)
             var tokens: [Int] = []
-            try Task.checkCancellation()
-            let alignment = decode(waveform[position ..< end], prompt: prompt, budget: budget, sampler: sampler,
-                                   timestamps: options.wordTimestamps) { token in
+            // The first chunk and explicit-language separators are known before decoding.
+            // Auto mode uses one separator chosen from the entire recording.
+            let separator = joiner.knownSeparator
+            var emitted = ""
+            let alignment = try decode(waveform[position ..< end], prompt: prompt, budget: budget, sampler: sampler,
+                                       timestamps: options.wordTimestamps) { token in
                 tokens.append(token)
-                guard emit != nil || p.verbose else { return }
+                guard let emit, let separator else { return }
                 let piece = tokenizer.decode(tokens: tokens, skipSpecialTokens: true)
-                let shown = Self.join(texts + [piece.trimmingCharacters(in: .whitespaces)], language: language)
+                let shown = separator + piece.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let delta = transcriptDelta(from: emitted, to: shown) {
-                    emit?(delta)
-                    if p.verbose { print(delta, terminator: "") }
+                    emit(delta)
                     emitted = shown
                 }
             }
             let text = tokenizer.decode(tokens: tokens, skipSpecialTokens: true)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            texts.append(text)
+            let suffix = joiner.append(text, isLast: end == total)
+            transcript += suffix
+            if let emit, let tail = transcriptDelta(from: emitted, to: suffix, complete: true) {
+                emit(tail)
+            }
+            if p.verbose && emit == nil { print(text) }
             var segment: [String: Any] = [
                 "start": Double(position) / Double(sampleRate), "end": Double(end) / Double(sampleRate), "text": text,
             ]
             if let alignment, let wordAligner {
-                let alignmentLanguage = language == "auto" && Self.isChineseOrJapaneseScript(text) ? "zh" : language
+                let alignmentLanguage = language == "auto" && Self.scriptBalance(text) > 0 ? "zh" : language
                 segment["words"] = try wordAligner.align(
                     text: text, language: alignmentLanguage, logits: alignment.ctc, boundaries: alignment.boundaries,
                     length: alignment.length, offset: Double(position) / Double(sampleRate),
@@ -169,16 +190,12 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
             generated += tokens.count
             position = end
         }
-        let text = Self.join(texts, language: language)
-        if let tail = transcriptDelta(from: emitted, to: text, complete: true) {
-            emit?(tail)
-            if p.verbose { print(tail) }
-        }
+        try Task.checkCancellation()
         let elapsed = Date().timeIntervalSince(start)
-        let promptCount = prompt.count * texts.count
+        let promptCount = prompt.count * segments.count
         Memory.clearCache()
         return STTOutput(
-            text: text, segments: segments, language: p.language,
+            text: transcript, segments: segments, language: p.language,
             promptTokens: promptCount, generationTokens: generated, totalTokens: promptCount + generated,
             promptTps: Double(promptCount) / max(elapsed, 0.001),
             generationTps: Double(generated) / max(elapsed, 0.001),
@@ -189,14 +206,14 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
     private func decode(
         _ chunk: MLXArray, prompt: [Int], budget: Int, sampler: any LogitSampler,
         timestamps: Bool, onToken: (Int) -> Void
-    ) -> (ctc: MLXArray, boundaries: MLXArray, length: Int)? {
-        guard chunk.dim(0) > 0, budget > 0 else { return nil }
+    ) throws -> (ctc: MLXArray, boundaries: MLXArray, length: Int)? {
         let filters = CohereTranscribe2Audio.melFilterbank(numMels: config.encoder.numMelBins)
         let (rawFeatures, valid) = CohereTranscribe2Audio.features(chunk, filters: filters, dither: dither)
         // The encoder runs in its convolutions' dtype, which quantization leaves alone.
         let dtype = (model.encoder.subsampler.layers[0] as? Conv2d)?.weight.dtype ?? .float32
         let features = rawFeatures.asType(dtype)
-        let capture: Set<Int> = timestamps ? Set([config.alignment!.timestampLayer, config.alignment!.boundaryLayer]) : []
+        let alignment = timestamps ? config.alignment : nil
+        let capture = Set([alignment?.timestampLayer, alignment?.boundaryLayer].compactMap { $0 })
         let (encoded, mask, states) = model.encoder.encode(features, lengths: MLXArray([Int32(valid)]), capture: capture)
         let memory = model.decoder.proj(encoded)
         let memoryMask = mask[0..., .newAxis, .newAxis, 0...]
@@ -204,7 +221,7 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         let crossCache = model.decoder.layers.map { _ in CohereTranscribe2CrossCache() }
         var ids = MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0)
         for _ in 0 ..< budget {
-            if Task.isCancelled { break }
+            try Task.checkCancellation()
             let hidden = model.decoder(ids, memory: memory, memoryMask: memoryMask, cache: cache, crossCache: crossCache)
             let logits = decoderLogits(hidden)
             let next = sampler.sample(logits: logits.asType(.float32))
@@ -213,9 +230,9 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
             onToken(token)
             ids = MLXArray([Int32(token)]).reshaped(1, 1)
         }
-        if timestamps, valid > 0, let alignment = config.alignment, let wordBoundaryHead,
-           let timestampHead = wordTimestampHead[alignment.timestampLayer],
-           let timestampState = states[alignment.timestampLayer], let boundaryState = states[alignment.boundaryLayer] {
+        if let timestampLayer = alignment?.timestampLayer, let boundaryLayer = alignment?.boundaryLayer,
+           let timestampHead = wordTimestampHead[timestampLayer], let wordBoundaryHead,
+           let timestampState = states[timestampLayer], let boundaryState = states[boundaryLayer] {
             let frames = (valid + config.encoder.subsamplingFactor - 1) / config.encoder.subsamplingFactor
             let ctc = timestampHead(timestampState.asType(.float32))[0]
             let boundary = wordBoundaryHead(boundaryState[0..., ..<frames, 0...].asType(.float32),
@@ -254,21 +271,42 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         return best
     }
 
-    /// Chinese and Japanese pieces join without spaces; with `auto`, when most letters are theirs.
-    static func join(_ texts: [String], language: String) -> String {
-        var noSpace = language == "zh" || language == "ja"
-        if language == "auto" {
-            noSpace = isChineseOrJapaneseScript(texts.joined())
+    struct ChunkJoiner {
+        private let language: String
+        private var first = true
+        private var totalBalance = 0
+        private var deferredChunks: [String] = []
+
+        init(language: String) { self.language = language }
+
+        var knownSeparator: String? {
+            if first || language == "zh" || language == "ja" { return "" }
+            return language == "auto" ? nil : " "
         }
-        return texts.joined(separator: noSpace ? "" : " ")
+
+        mutating func append(_ text: String, isLast: Bool) -> String {
+            if language == "auto" { totalBalance += CohereTranscribe2Model.scriptBalance(text) }
+            if let separator = knownSeparator {
+                first = false
+                return separator + text
+            }
+            deferredChunks.append(text)
+            guard isLast else { return "" }
+            let separator = totalBalance > 0 ? "" : " "
+            return separator + deferredChunks.joined(separator: separator)
+        }
     }
 
-    static func isChineseOrJapaneseScript(_ text: String) -> Bool {
-        let letterCategories: Set<Unicode.GeneralCategory> = [
-            .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
-        ]
-        let letters = text.unicodeScalars.filter { letterCategories.contains($0.properties.generalCategory) }
-        return 2 * letters.filter(isChineseOrJapanese).count > letters.count
+    /// Positive when Chinese ideographs and Japanese kana outnumber other letters.
+    static func scriptBalance(_ text: String) -> Int {
+        text.unicodeScalars.reduce(0) { balance, scalar in
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter:
+                return balance + (isChineseOrJapanese(scalar) ? 1 : -1)
+            default:
+                return balance
+            }
+        }
     }
 
     private static func isChineseOrJapanese(_ scalar: Unicode.Scalar) -> Bool {
@@ -328,12 +366,12 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         return result
     }
 
-    public static func fromPretrained(_ modelRepo: String, cache: HubCache = .default) async throws
+    public static func fromPretrained(_ modelRepo: String, hfToken: String? = nil, cache: HubCache = .default) async throws
         -> CohereTranscribe2Model
     {
         guard let repo = Repo.ID(rawValue: modelRepo) else { throw STTModelError.invalidRepositoryID(modelRepo) }
         let directory = try await ModelUtils.resolveOrDownloadModel(
-            repoID: repo, requiredExtension: ".safetensors", cache: cache)
+            repoID: repo, requiredExtension: ".safetensors", hfToken: hfToken, cache: cache)
         return try await fromModelDirectory(directory)
     }
 
@@ -341,14 +379,15 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         let config = try JSONDecoder().decode(
             CohereTranscribe2Config.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
         if let alignment = config.alignment {
-            guard (0..<config.encoder.numHiddenLayers).contains(alignment.timestampLayer),
-                  (0..<config.encoder.numHiddenLayers).contains(alignment.boundaryLayer) else {
+            let indices = [alignment.timestampLayer, alignment.boundaryLayer].compactMap { $0 }
+            guard indices.allSatisfy((0..<config.encoder.numHiddenLayers).contains) else {
                 throw STTError.invalidInput("Alignment layer index is outside the encoder")
             }
         }
         let model = CohereTranscribe2Model(config)
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.pathExtension == "safetensors" && $0.lastPathComponent != "fp8_scales.safetensors" }
+            .filter { $0.lastPathComponent.hasPrefix("model") && $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
         guard !files.isEmpty else {
             throw STTError.modelNotInitialized("No Cohere Transcribe 2 safetensors in \(directory.path)")
         }
@@ -364,7 +403,7 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         }
         try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
         model.tokenizer = try await loadSTTTokenizer(from: directory)
-        if config.alignment != nil, let tokenizer = model.tokenizer {
+        if !model.wordTimestampHead.isEmpty, model.wordBoundaryHead != nil, let tokenizer = model.tokenizer {
             model.wordAligner = try CohereTranscribe2WordAligner(
                 tokenizer: tokenizer, tokenizerJSON: Data(contentsOf: directory.appendingPathComponent("tokenizer.json")))
         }
