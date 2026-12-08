@@ -27,7 +27,7 @@ enum CohereTranscribe2Audio {
             waveform = waveform.mean(axis: channelsFirst ? 0 : 1)
         }
         guard inputSampleRate != sampleRate else { return waveform }
-        return try resampleAudio(waveform, from: inputSampleRate, to: sampleRate)
+        return MLXArray(kaiserResampleAudio(waveform.asArray(Float.self), from: inputSampleRate, to: sampleRate))
     }
 
     static func melFilterbank(numMels: Int) -> MLXArray {

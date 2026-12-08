@@ -155,6 +155,11 @@ struct CohereTranscribe2Tests {
             #expect(mono.shape == [16000])
             #expect(mono.abs().max().item(Float.self) == 0)
         }
+        // mlx_audio.resample.resample_audio_array, including edge padding and a fractional last frame.
+        let resampled = try CohereTranscribe2Audio.prepareWaveform(MLXArray([Float(1), 0, -1, 0, 0.5]), inputSampleRate: 24000)
+        let expected = MLXArray([Float(0.95461148), -0.59969914, -0.18939112, 0.63895369])
+        #expect(resampled.shape == expected.shape)
+        #expect(MLX.abs(resampled - expected).max().item(Float.self) < 1e-7)
         #expect(throws: STTError.self) {
             try CohereTranscribe2Audio.prepareWaveform(frames, inputSampleRate: 0)
         }

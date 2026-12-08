@@ -305,7 +305,14 @@ enum App {
 
         let model = try await loadModel(repo: options.model)
         let (inputSampleRate, inputAudio) = try loadAudioArray(from: inputURL)
-        let audio = try prepareAudioForSTT(inputAudio, inputSampleRate: inputSampleRate, targetSampleRate: model.sampleRate)
+        let audio: MLXArray
+        var cohereOptions = options.cohereOptions
+        if case .stt(let sttModel) = model, sttModel is CohereTranscribe2Model {
+            audio = inputAudio
+            cohereOptions.inputSampleRate = inputSampleRate
+        } else {
+            audio = try prepareAudioForSTT(inputAudio, inputSampleRate: inputSampleRate, targetSampleRate: model.sampleRate)
+        }
 
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -348,9 +355,9 @@ enum App {
 
             if options.stream {
                 output = try await runStreaming(model: sttModel, audio: audio, parameters: params,
-                                                cohereOptions: options.cohereOptions)
+                                                cohereOptions: cohereOptions)
             } else if let cohere = sttModel as? CohereTranscribe2Model {
-                output = try cohere.generate(audio: audio, generationParameters: params, options: options.cohereOptions)
+                output = try cohere.generate(audio: audio, generationParameters: params, options: cohereOptions)
             } else {
                 output = sttModel.generate(audio: audio, generationParameters: params)
             }

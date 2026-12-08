@@ -80,13 +80,11 @@ SRT and VTT use chunk-level segments.
 ## Audio and alignment
 
 - Waveform arrays default to 16 kHz. Set `CohereTranscribe2Options(inputSampleRate:)` to
-  resample other rates. Both channels-last audio and channels-first audio with up to eight
+  resample other rates using the Python frontend's Kaiser filter. Both channels-last audio and channels-first audio with up to eight
   channels are downmixed to mono. The CLI resamples input files automatically.
 - Audio longer than 35 s is cut at the quietest 0.1 s in the 5 s before each 35 s mark.
   `maxTokens` applies to each chunk. Chunk text joins without spaces for Chinese and Japanese.
-  In `auto` mode Swift commits each separator once, using the majority script through that
-  chunk. Python chooses one separator after decoding the whole recording. Earlier spaces can
-  therefore differ on recordings whose majority script changes after the second chunk.
+  In `auto` mode, the majority script across the full recording determines the separator for every chunk.
 - Word times are seconds from the beginning of the complete recording, including across chunks.
   They combine CTC alignment with the model's word-boundary head.
 - Use `.verbatim` to retain the model's verbatim transcription style, or `.clean` for its clean
