@@ -35,27 +35,43 @@ private func tinyCohere2Config() throws -> CohereTranscribe2Config {
 }
 
 struct CohereTranscribe2Tests {
+    // The stored Python tensors were generated on an M5 Max. Other GPU families
+    // and the CPU use different FFT, transcendental and matrix-multiply kernels.
+    private var usesReferenceGPU: Bool {
+        Device.defaultDevice() == .gpu && GPU.deviceInfo().architecture == "applegpu_g17s"
+    }
+
     private func precisionReference() throws -> [String: MLXArray] {
         let url = try #require(Bundle.module.url(
             forResource: "cohere2_precision", withExtension: "safetensors", subdirectory: "media"))
         return try MLX.loadArrays(url: url)
     }
 
-    @Test func ditherMatchesPythonPreciseInverseErf() throws {
-        let reference = try precisionReference()
-        let expected = try #require(reference["noise"])
-        let actual = CohereTranscribe2AudioMath.normal(count: expected.size)
-        #expect(MLX.all(actual .== expected).item(Bool.self))
+    @Test(arguments: [Device.gpu, .cpu])
+    func ditherMatchesPythonPreciseInverseErf(device: Device) throws {
+        try Device.withDefaultDevice(device) {
+            let reference = try precisionReference()
+            let expected = try #require(reference["noise"])
+            let actual = CohereTranscribe2AudioMath.normal(count: expected.size)
+            let error = MLX.abs(actual - expected).max().item(Float.self)
+            #expect(error <= (usesReferenceGPU ? 0 : 1e-6))
+        }
     }
 
-    @Test func frontendMatchesPythonExactlyThroughNormalization() throws {
-        // Synthetic one-second waveform; metadata records the formula and Python revision.
-        // Checks float32 values before BF16 rounding, including precise log, power and sqrt.
-        let reference = try precisionReference()
-        let (actual, valid) = CohereTranscribe2Audio.features(
-            try #require(reference["audio"]), filters: CohereTranscribe2Audio.melFilterbank(numMels: 128))
-        #expect(valid == 100)
-        #expect(MLX.all(actual .== (try #require(reference["features"]))).item(Bool.self))
+    @Test(arguments: [Device.gpu, .cpu])
+    func frontendMatchesPythonThroughNormalization(device: Device) throws {
+        try Device.withDefaultDevice(device) {
+            let reference = try precisionReference()
+            let (actual, valid) = CohereTranscribe2Audio.features(
+                try #require(reference["audio"]), filters: CohereTranscribe2Audio.melFilterbank(numMels: 128))
+            #expect(valid == 100)
+            let expected = try #require(reference["features"])
+            #expect(actual.shape == expected.shape)
+            // Python CPU vs M5 Metal: max 0.0219, mean 0.000264 before BF16 rounding.
+            let error = MLX.abs(actual - expected)
+            #expect(error.max().item(Float.self) <= (usesReferenceGPU ? 0 : 0.03))
+            #expect(error.mean().item(Float.self) <= (usesReferenceGPU ? 0 : 0.0005))
+        }
     }
 
     @Test func decoderPrefillProjectionMatchesPython() throws {
@@ -63,7 +79,11 @@ struct CohereTranscribe2Tests {
         let weight = try #require(reference["projection_weight"])
         let hidden = try #require(reference["projection_hidden"])
         let expected = try #require(reference["projection_logits"])
-        // The last-position-only GEMV differs from the reference prefill GEMM by > 1e-3.
+        // Python projects the entire prompt. A last-position-only GEMV differs by
+        // > 1e-3 on the fixture GPU, while other devices can use a different GEMM.
+        let fullProjection = matmul(hidden, weight.T)[0..., -1, 0...]
+        let referenceError = MLX.abs(fullProjection - expected).max().item(Float.self)
+        #expect(referenceError <= (usesReferenceGPU ? 0 : 0.0025))
         for tied in [true, false] {
             var config = try tinyCohere2Config()
             config.tieWordEmbeddings = tied
@@ -73,7 +93,7 @@ struct CohereTranscribe2Tests {
             } else {
                 try #require(model.projOut).update(parameters: ModuleParameters.unflattened([("weight", weight)]), verify: .all)
             }
-            #expect(MLX.all(model.decoderLogits(hidden) .== expected).item(Bool.self))
+            #expect(MLX.all(model.decoderLogits(hidden) .== fullProjection).item(Bool.self))
         }
     }
 

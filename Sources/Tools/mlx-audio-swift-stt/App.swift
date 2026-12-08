@@ -393,7 +393,7 @@ enum App {
             print(String(format: "Prompt: %d tokens, %.3f tokens-per-sec", output.promptTokens, output.promptTps))
             print(String(format: "Generation: %d tokens, %.3f tokens-per-sec", output.generationTokens, output.generationTps))
             print(String(format: "Peak memory: %.2f GB", output.peakMemoryUsage))
-            if !output.text.isEmpty {
+            if !options.stream, !output.text.isEmpty {
                 print("Transcription:\n\(output.text.prefix(500))")
             }
         }
@@ -449,6 +449,7 @@ enum App {
         }
 
         if let finalOutput {
+            if !emittedToken, !finalOutput.text.isEmpty { print(finalOutput.text) }
             return finalOutput
         }
 
