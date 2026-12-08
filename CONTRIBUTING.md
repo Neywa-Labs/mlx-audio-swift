@@ -59,7 +59,7 @@ xcodebuild build-for-testing \
   MACOSX_DEPLOYMENT_TARGET=14.0 \
   CODE_SIGNING_ALLOWED=NO
 
-xcodebuild test-without-building \
+TEST_RUNNER_MLX_ENABLE_TF32=0 xcodebuild test-without-building \
   -xcconfig Config/MLX.xcconfig \
   -scheme MLXAudio-Package \
   -destination 'platform=macOS' \
@@ -73,6 +73,10 @@ math for the entire build, including the `mlx-swift` dependency, to match Python
 MLX's arithmetic. SwiftPM target settings cannot configure a dependency's Metal
 compiler; an Xcode app consuming this package must apply the same settings to its
 dependency build (for example, pass this xcconfig to `xcodebuild`).
+
+Numerical tests disable TF32 through `TEST_RUNNER_MLX_ENABLE_TF32=0`, which Xcode
+forwards to the test process as `MLX_ENABLE_TF32=0`. This matches Python MLX's test
+runner and keeps frozen float32 references comparable across GPU generations.
 
 ## Adding a New Model
 

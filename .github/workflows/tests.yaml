@@ -58,6 +58,9 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
           COMPILER_INDEX_STORE_ENABLE=NO
       - name: Run tests
+        env:
+          # Match Python MLX's numerical-test mode across GPU generations.
+          TEST_RUNNER_MLX_ENABLE_TF32: '0'
         # MLX tests share the GPU and allocate model weights. Run them sequentially
         # to keep concurrent model allocations within the macOS runner's memory.
         run: >-

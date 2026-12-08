@@ -211,24 +211,46 @@ struct StableAudio3Tests {
 
     @Test func slidingWindowAttentionEqualsBandLimitedDenseAttention() {
         let length = 5 * 17
-        let attention = StableAudio3DifferentialAttention(dim: 128, slidingWindow: true)
-        let x = MLXRandom.normal([1, length, 128], key: MLXRandom.key(0))
-        let parts = split(attention.toQKV(x), parts: 5, axis: -1).map(stableAudio3ToHeads)
-        let positions = MLXArray(0 ..< length)
-        let band = abs(positions.expandedDimensions(axis: 1) - positions.expandedDimensions(axis: 0)) .<= 17
-        func dense(_ query: MLXArray, _ keys: MLXArray) -> MLXArray {
-            MLXFast.scaledDotProductAttention(
-                queries: stableAudio3Rope(attention.qNorm(query)),
-                keys: stableAudio3Rope(attention.kNorm(keys)),
-                values: parts[2],
-                scale: stableAudio3AttentionScale,
-                mask: .array(band)
-            )
+        let attention = withRandomState(MLXRandom.RandomState(seed: 0)) {
+            StableAudio3DifferentialAttention(dim: 128, slidingWindow: true)
         }
-        expectClose(
-            attention.attendWindowed(parts[0], parts[1], parts[2], parts[3], parts[4]),
-            dense(parts[0], parts[1]) - dense(parts[3], parts[4]),
-            tolerance: 1e-4)
+        // Fixed projected inputs isolate window/mask correctness from projection kernels.
+        let parts = (0..<5).map {
+            MLXRandom.normal([1, 2, length, 64], key: MLXRandom.key(UInt64($0)))
+        }
+        eval(parts)
+        func outputs(on device: Device) -> (windowed: MLXArray, dense: MLXArray, narrower: MLXArray) {
+            Device.withDefaultDevice(device) {
+                let positions = MLXArray(0 ..< length)
+                let distance = abs(positions.expandedDimensions(axis: 1) - positions.expandedDimensions(axis: 0))
+                func dense(radius: Int) -> MLXArray {
+                    func attend(_ query: MLXArray, _ keys: MLXArray) -> MLXArray {
+                        MLXFast.scaledDotProductAttention(
+                            queries: stableAudio3Rope(attention.qNorm(query)),
+                            keys: stableAudio3Rope(attention.kNorm(keys)),
+                            values: parts[2], scale: stableAudio3AttentionScale,
+                            mask: .array(distance .<= radius))
+                    }
+                    return attend(parts[0], parts[1]) - attend(parts[3], parts[4])
+                }
+                let windowed = attention.attendWindowed(parts[0], parts[1], parts[2], parts[3], parts[4])
+                let full = dense(radius: 17), narrower = dense(radius: 16)
+                eval(windowed, full, narrower)
+                return (windowed, full, narrower)
+            }
+        }
+        let cpu = outputs(on: .cpu), gpu = outputs(on: .gpu)
+        let cpuError = abs(cpu.windowed - cpu.dense).max().item(Float.self)
+        let windowedError = abs(gpu.windowed - cpu.windowed).max().item(Float.self)
+        let denseError = abs(gpu.dense - cpu.dense).max().item(Float.self)
+        let wrongWindowError = abs(cpu.narrower - cpu.dense).max().item(Float.self)
+        // Keep window/mask equivalence strict on CPU. GPU layouts can select
+        // different TF32 kernels; bound both against that independent reference.
+        #expect(cpuError < 1e-5)
+        #expect(windowedError < 1e-3)
+        #expect(denseError < 1e-3)
+        // The GPU bound must still reject an off-by-one window boundary.
+        #expect(wrongWindowError > 1e-2)
     }
 
     @Test(arguments: [(77, Set([77])), (144, Set([144])), (400, Set([144]))])
