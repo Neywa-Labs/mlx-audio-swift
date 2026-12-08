@@ -51,23 +51,24 @@ enum CohereTranscribe2Audio {
         let count = x.dim(0)
         if dither > 0 {
             // A fixed key per length, as the reference does, so results are reproducible.
-            x = x + dither * MLXRandom.normal([count], key: MLXRandom.key(UInt64(count)))
+            x = x + dither * CohereTranscribe2AudioMath.normal(count: count)
         }
         if count > 1 {
             x = MLX.concatenated([x[0 ..< 1], x[1...] - preemphasis * x[..<(count - 1)]])
         }
         let spectrum = stft(audio: x, window: window(), nFft: nFft, hopLength: hopLength, padMode: .constant)
         // Keep [mel, time] through normalization, matching the reference's reduction order.
-        var mel = MLX.log(MLX.matmul(filters, MLX.abs(spectrum).square().T) + logGuard)
+        var mel = CohereTranscribe2AudioMath.log(MLX.matmul(filters, MLX.abs(spectrum).square().T) + logGuard)
         let frames = mel.dim(1)
         let valid = min(count / hopLength, frames)
         if valid > 0 {
             let head = mel[0..., ..<valid]
             let mean = head.mean(axis: 1, keepDims: true)
             let variance = valid > 1
-                ? ((head - mean).square().sum(axis: 1, keepDims: true) / Float(valid - 1))
+                // Python uses ** 2 here: Metal's power and square kernels round differently.
+                ? (CohereTranscribe2AudioMath.powerOfTwo(head - mean).sum(axis: 1, keepDims: true) / Float(valid - 1))
                 : MLXArray.zeros(like: mean)
-            mel = (mel - mean) / (MLX.sqrt(variance) + normalizeEps)
+            mel = (mel - mean) / (CohereTranscribe2AudioMath.sqrt(variance) + normalizeEps)
         }
         if valid < frames {
             let keep = MLXArray(0 ..< Int32(frames)) .< Int32(valid)

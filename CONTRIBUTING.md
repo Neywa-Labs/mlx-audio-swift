@@ -53,18 +53,26 @@ Then run the usual local checks:
 
 ```bash
 xcodebuild build-for-testing \
+  -xcconfig Config/MLX.xcconfig \
   -scheme MLXAudio-Package \
   -destination 'platform=macOS' \
   MACOSX_DEPLOYMENT_TARGET=14.0 \
   CODE_SIGNING_ALLOWED=NO
 
 xcodebuild test-without-building \
+  -xcconfig Config/MLX.xcconfig \
   -scheme MLXAudio-Package \
   -destination 'platform=macOS' \
   -skip-testing:'MLXAudioTests/SmokeTests' \
   -parallel-testing-enabled NO \
   CODE_SIGNING_ALLOWED=NO
 ```
+
+Use `-xcconfig Config/MLX.xcconfig` for CLI builds too. This disables Metal fast
+math for the entire build, including the `mlx-swift` dependency, to match Python
+MLX's arithmetic. SwiftPM target settings cannot configure a dependency's Metal
+compiler; an Xcode app consuming this package must apply the same settings to its
+dependency build (for example, pass this xcconfig to `xcodebuild`).
 
 ## Adding a New Model
 

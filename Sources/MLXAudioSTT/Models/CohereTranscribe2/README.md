@@ -51,6 +51,18 @@ microphone timestamps.
 
 ## CLI
 
+Build with the repository's precise Metal configuration:
+
+```sh
+xcodebuild build -scheme mlx-audio-swift-stt -configuration Release \
+  -destination 'platform=macOS' -xcconfig Config/MLX.xcconfig
+```
+
+The settings must also reach `mlx-swift` when embedding the model in an Xcode app.
+Xcode's default fast math can change BF16 encoder outputs and word boundaries.
+For Python comparisons, use the same checkpoint, MLX version, 16 kHz audio,
+explicit language, transcript mode, and greedy decoding (`temperature: 0`).
+
 ```sh
 mlx-audio-swift-stt \
   --model nativ-community/cohere-transcribe-2.0-nano-8bit \

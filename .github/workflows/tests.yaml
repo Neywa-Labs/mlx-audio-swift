@@ -36,8 +36,8 @@ jobs:
           deriveddata-directory: ${{ env.DERIVED_DATA_PATH }}
           sourcepackages-directory: ${{ env.SOURCE_PACKAGES_PATH }}
           # A new key saves incremental build results; the prefix reuses compatible builds.
-          key: deriveddata-v1-${{ steps.build-environment.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved', '.github/workflows/tests.yaml') }}-${{ github.sha }}
-          restore-keys: deriveddata-v1-${{ steps.build-environment.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved', '.github/workflows/tests.yaml') }}-
+          key: deriveddata-v1-${{ steps.build-environment.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Config/MLX.xcconfig', '.github/workflows/tests.yaml') }}-${{ github.sha }}
+          restore-keys: deriveddata-v1-${{ steps.build-environment.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved', 'Config/MLX.xcconfig', '.github/workflows/tests.yaml') }}-
           swiftpm-cache-key: sourcepackages-v1-${{ steps.build-environment.outputs.key }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           # Source timestamps are restored by the action; include the test resources too.
           restore-mtime-targets: |
@@ -48,6 +48,7 @@ jobs:
       - name: Build
         run: >-
           xcodebuild build-for-testing
+          -xcconfig Config/MLX.xcconfig
           -scheme MLXAudio-Package
           -destination 'platform=macOS'
           -derivedDataPath "$DERIVED_DATA_PATH"
@@ -61,6 +62,7 @@ jobs:
         # to keep concurrent model allocations within the macOS runner's memory.
         run: >-
           xcodebuild test-without-building
+          -xcconfig Config/MLX.xcconfig
           -scheme MLXAudio-Package
           -destination 'platform=macOS'
           -parallel-testing-enabled NO

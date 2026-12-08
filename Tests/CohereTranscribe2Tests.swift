@@ -26,6 +26,48 @@ private func tinyCohere2Config() throws -> CohereTranscribe2Config {
 }
 
 struct CohereTranscribe2Tests {
+    private func precisionReference() throws -> [String: MLXArray] {
+        let url = try #require(Bundle.module.url(
+            forResource: "cohere2_precision", withExtension: "safetensors", subdirectory: "media"))
+        return try MLX.loadArrays(url: url)
+    }
+
+    @Test func ditherMatchesPythonPreciseInverseErf() throws {
+        let reference = try precisionReference()
+        let expected = try #require(reference["noise"])
+        let actual = CohereTranscribe2AudioMath.normal(count: expected.size)
+        #expect(MLX.all(actual .== expected).item(Bool.self))
+    }
+
+    @Test func frontendMatchesPythonExactlyThroughNormalization() throws {
+        // Synthetic one-second waveform; metadata records the formula and Python revision.
+        // Checks float32 values before BF16 rounding, including precise log, power and sqrt.
+        let reference = try precisionReference()
+        let (actual, valid) = CohereTranscribe2Audio.features(
+            try #require(reference["audio"]), filters: CohereTranscribe2Audio.melFilterbank(numMels: 128))
+        #expect(valid == 100)
+        #expect(MLX.all(actual .== (try #require(reference["features"]))).item(Bool.self))
+    }
+
+    @Test func decoderPrefillProjectionMatchesPython() throws {
+        let reference = try precisionReference()
+        let weight = try #require(reference["projection_weight"])
+        let hidden = try #require(reference["projection_hidden"])
+        let expected = try #require(reference["projection_logits"])
+        // The last-position-only GEMV differs from the reference prefill GEMM by > 1e-3.
+        for tied in [true, false] {
+            var config = try tinyCohere2Config()
+            config.tieWordEmbeddings = tied
+            let model = CohereTranscribe2Model(config)
+            if tied {
+                try model.model.decoder.embedTokens.update(parameters: ModuleParameters.unflattened([("weight", weight)]), verify: .all)
+            } else {
+                try #require(model.projOut).update(parameters: ModuleParameters.unflattened([("weight", weight)]), verify: .all)
+            }
+            #expect(MLX.all(model.decoderLogits(hidden) .== expected).item(Bool.self))
+        }
+    }
+
     @Test func configDecoding() throws {
         let config = try tinyCohere2Config()
         #expect(config.modelType == "cohere_asr_v2")

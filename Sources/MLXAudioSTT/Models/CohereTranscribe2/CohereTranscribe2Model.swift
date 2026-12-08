@@ -206,8 +206,7 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         for _ in 0 ..< budget {
             if Task.isCancelled { break }
             let hidden = model.decoder(ids, memory: memory, memoryMask: memoryMask, cache: cache, crossCache: crossCache)
-            let last = hidden[0..., -1, 0...]
-            let logits = projOut.map { $0(last) } ?? model.decoder.embedTokens.asLinear(last)
+            let logits = decoderLogits(hidden)
             let next = sampler.sample(logits: logits.asType(.float32))
             let token = next.item(Int.self)
             if token == config.eosTokenId { break }
@@ -226,6 +225,12 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         return nil
     }
 
+    func decoderLogits(_ hidden: MLXArray) -> MLXArray {
+        // Match Python's prefill GEMM shape before selecting the last position.
+        let projected = projOut.map { $0(hidden) } ?? model.decoder.embedTokens.asLinear(hidden)
+        return projected[0..., -1, 0...]
+    }
+
     // MARK: Long audio
 
     static let chunkSamples = 35 * 16000
@@ -239,13 +244,11 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         let end = min(start + chunkSamples, total)
         guard end < total else { return end }
         let searchStart = end - searchSamples
-        let samples = waveform[searchStart ..< end].asArray(Float.self)
         var best = searchStart
         var lowest = Float.infinity
         for offset in stride(from: 0, to: searchSamples - energyWindow, by: energyWindow) {
-            var energy: Float = 0
-            for sample in samples[offset ..< offset + energyWindow] { energy += sample * sample }
-            energy /= Float(energyWindow)
+            let position = searchStart + offset
+            let energy = CohereTranscribe2AudioMath.powerOfTwo(waveform[position ..< position + energyWindow]).mean().item(Float.self)
             if energy < lowest { (lowest, best) = (energy, searchStart + offset) }
         }
         return best
