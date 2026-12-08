@@ -1,0 +1,169 @@
+import Foundation
+import MLX
+import MLXAudioCore
+import MLXNN
+import Testing
+
+@testable import MLXAudioSTT
+
+private let tinyCohere2ConfigJSON = #"""
+    {"model_type":"cohere_asr_v2","vocab_size":32,"tie_word_embeddings":true,"eos_token_id":3,
+     "decoder_start_token_id":5,
+     "encoder_config":{"hidden_size":16,"num_hidden_layers":2,"num_attention_heads":2,"intermediate_size":32,
+       "attention_bias":false,"mlp_bias":true,"rms_norm_eps":1e-6,
+       "rope_parameters":{"rope_type":"default","rope_theta":10000.0},"convolution_bias":true,
+       "conv_kernel_size":3,"subsampling_factor":8,"subsampling_conv_channels":4,
+       "subsampling_conv_kernel_size":3,"subsampling_conv_stride":2,"num_mel_bins":16},
+     "decoder_config":{"vocab_size":32,"hidden_size":8,"num_hidden_layers":2,"num_attention_heads":2,
+       "num_key_value_heads":1,"head_dim":4,"intermediate_size":16,"attention_bias":false,"mlp_bias":false,
+       "rms_norm_eps":1e-6,"rope_parameters":{"rope_type":"default","rope_theta":10000.0},
+       "max_position_embeddings":64,"encoder_hidden_size":16},
+     "quantization":{"group_size":64,"bits":8,"mode":"affine"}}
+    """#
+
+private func tinyCohere2Config() throws -> CohereTranscribe2Config {
+    try JSONDecoder().decode(CohereTranscribe2Config.self, from: Data(tinyCohere2ConfigJSON.utf8))
+}
+
+struct CohereTranscribe2Tests {
+    @Test func configDecoding() throws {
+        let config = try tinyCohere2Config()
+        #expect(config.modelType == "cohere_asr_v2")
+        #expect(config.decoderStartTokenId == 5)
+        #expect(config.encoder.headDim == 8)
+        #expect(config.encoder.ropeTheta == 10000)
+        #expect(config.decoder.numKeyValueHeads == 1)
+        #expect(config.decoder.encoderHiddenSize == 16)
+        #expect(config.perLayerQuantization?.quantization?.bits == 8)
+    }
+
+    @Test func modelTypeFromRepository() {
+        #expect(STT.inferModelType(from: "mlx-community/cohere-transcribe-2.0-8bit") == "cohere_asr_v2")
+        #expect(STT.inferModelType(from: "mlx-community/cohere-transcribe-2.0-nano-8bit") == "cohere_asr_v2")
+        #expect(STT.inferModelType(from: "beshkenadze/cohere-transcribe-03-2026-mlx-fp16") == "cohere_asr")
+    }
+
+    @Test func featuresNormalizeTheCompleteFramesAndZeroTheRest() {
+        let audio = MLXRandom.normal([16_050], key: MLXRandom.key(7)) * 0.1
+        let filters = CohereTranscribe2Audio.melFilterbank(numMels: 16)
+        let (features, valid) = CohereTranscribe2Audio.features(audio, filters: filters)
+        // A centered STFT has one more frame than complete hops.
+        #expect(features.shape == [1, 101, 16])
+        #expect(valid == 100)
+        let head = features[0, ..<valid]
+        #expect(MLX.abs(head.mean(axis: 0)).max().item(Float.self) < 1e-4)
+        let std = MLX.sqrt(head.variance(axis: 0, ddof: 1))
+        #expect(MLX.abs(std - 1).max().item(Float.self) < 1e-3)
+        #expect(MLX.abs(features[0, valid...]).max().item(Float.self) == 0)
+    }
+
+    @Test func subsamplerLengthsUseFloorDivision() throws {
+        let config = try tinyCohere2Config()
+        let subsampler = CohereTranscribe2Subsampler(config.encoder)
+        // 101 frames, 100 valid: 100 → 50 → 25 → 13, while the output has 13 frames.
+        let (out, lengths) = subsampler(MLXArray.ones([1, 101, 16]), lengths: MLXArray([Int32(100)]))
+        #expect(out.shape == [1, 13, 16])
+        #expect(lengths.asArray(Int32.self) == [13])
+        // 96 valid: 96 → 48 → 24 → 12, where exact division would keep a 13th frame.
+        #expect(subsampler(MLXArray.ones([1, 101, 16]), lengths: MLXArray([Int32(96)])).1.asArray(Int32.self) == [12])
+    }
+
+    @Test func decoderCacheMatchesAFullPass() throws {
+        let config = try tinyCohere2Config()
+        let model = CohereTranscribe2Model(config)
+        model.train(false)
+        let features = MLXRandom.normal([1, 81, 16], key: MLXRandom.key(1))
+        let (encoded, valid) = model.model.encoder(features, lengths: MLXArray([Int32(80)]))
+        #expect(encoded.shape == [1, 11, 16])
+        let memory = model.model.decoder.proj(encoded)
+        let mask = valid[0..., .newAxis, .newAxis, 0...]
+        let ids: [Int32] = [5, 7, 9, 11, 13]
+        let layers = model.model.decoder.layers
+
+        let full = model.model.decoder(
+            MLXArray(ids).reshaped(1, -1), memory: memory, memoryMask: mask,
+            cache: layers.map { _ in KVCacheSimple() }, crossCache: layers.map { _ in CohereTranscribe2CrossCache() })
+
+        let cache: [KVCache] = layers.map { _ in KVCacheSimple() }
+        let crossCache = layers.map { _ in CohereTranscribe2CrossCache() }
+        var stepped = model.model.decoder(
+            MLXArray(Array(ids[..<3])).reshaped(1, -1), memory: memory, memoryMask: mask,
+            cache: cache, crossCache: crossCache)
+        for id in ids[3...] {
+            stepped = model.model.decoder(
+                MLXArray([id]).reshaped(1, 1), memory: memory, memoryMask: mask, cache: cache, crossCache: crossCache)
+        }
+        // The cached steps see the same history as one pass, up to the attention kernels' rounding...
+        #expect(MLX.abs(full[0, -1] - stepped[0, -1]).max().item(Float.self) < 1e-2)
+        // ...and far from a step that has none.
+        let alone = model.model.decoder(
+            MLXArray([ids[4]]).reshaped(1, 1), memory: memory, memoryMask: mask,
+            cache: layers.map { _ in KVCacheSimple() }, crossCache: layers.map { _ in CohereTranscribe2CrossCache() })
+        #expect(MLX.abs(full[0, -1] - alone[0, -1]).max().item(Float.self) > 0.1)
+        #expect(model.model.decoder.embedTokens.asLinear(full).shape == [1, 5, 32])
+    }
+
+    @Test func longAudioIsCutAtTheQuietestPointBefore35Seconds() {
+        var samples = [Float](repeating: 0.5, count: 50 * 16000)
+        let quiet = 32 * 16000
+        for i in quiet ..< quiet + 1600 { samples[i] = 0 }
+        let waveform = MLXArray(samples)
+        #expect(CohereTranscribe2Model.chunkEnd(waveform, from: 0) == quiet)
+        #expect(CohereTranscribe2Model.chunkEnd(waveform, from: quiet) == 50 * 16000)
+    }
+
+    @Test func chineseAndJapaneseJoinWithoutSpaces() {
+        #expect(CohereTranscribe2Model.join(["你好", "世界"], language: "zh") == "你好世界")
+        #expect(CohereTranscribe2Model.join(["Hello", "world"], language: "en") == "Hello world")
+        #expect(CohereTranscribe2Model.join(["大家好，今天我们讨论定价", "OK"], language: "auto") == "大家好，今天我们讨论定价OK")
+        #expect(CohereTranscribe2Model.join(["我要去这个", "university"], language: "auto") == "我要去这个 university")
+        #expect(CohereTranscribe2Model.join(["Hello", "world"], language: "auto") == "Hello world")
+    }
+
+    @Test func sanitizeDropsTheWordTimestampHeads() {
+        let weights: [String: MLXArray] = [
+            "model.decoder.norm.weight": .ones([8]),
+            "word_boundary_head.classifier.weight": .ones([2, 1, 4]),
+            "word_timestamp_head.8.weight": .ones([4, 1, 4]),
+            "proj_out.weight": .ones([32, 8]),
+        ]
+        #expect(Array(CohereTranscribe2Model.sanitize(weights, tieWordEmbeddings: true).keys) == ["model.decoder.norm.weight"])
+    }
+}
+
+/// Opt-in: set COHERE_TRANSCRIBE2_MODEL_DIR to a downloaded MLX checkpoint, such as
+/// mlx-community/cohere-transcribe-2.0-nano-8bit. Never downloads in CI.
+struct CohereTranscribe2CheckpointTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["COHERE_TRANSCRIBE2_MODEL_DIR"] != nil))
+    func transcribesTheTestRecording() async throws {
+        let path = try #require(ProcessInfo.processInfo.environment["COHERE_TRANSCRIBE2_MODEL_DIR"])
+        let loaded = try await STT.loadModel(modelRepo: path)
+        let model = try #require(loaded as? CohereTranscribe2Model)
+        #expect(try model.promptTokens(language: "en") == [13764, 7, 4, 5, 221, 62])
+        #expect(try model.promptTokens(language: "auto") == [13764, 7, 4, 5, 221, 21])
+
+        let url = try #require(Bundle.module.url(forResource: "multi_speaker", withExtension: "wav", subdirectory: "media"))
+        let (_, audio) = try loadAudioArray(from: url, sampleRate: model.sampleRate)
+        let parameters = STTGenerateParameters(maxTokens: 512, temperature: 0, topP: 1, language: "en")
+        let output = model.generate(audio: audio, generationParameters: parameters)
+        #expect(output.text.contains("This is Diane in New Jersey."))
+        #expect(output.text.contains("originally from Chicago"))
+
+        var streamed = ""
+        var result: STTOutput?
+        for try await event in model.generateStream(audio: audio, generationParameters: parameters) {
+            switch event {
+            case .token(let token): streamed += token
+            case .result(let output): result = output
+            default: break
+            }
+        }
+        #expect(result?.text == output.text)
+        #expect(streamed == output.text)
+
+        // 90 s: three chunks, cut where the recording repeats.
+        let long = model.generate(audio: MLX.concatenated([audio, audio, audio]), generationParameters: parameters)
+        #expect(long.segments?.count == 3)
+        #expect(long.text == [output.text, output.text, output.text].joined(separator: " "))
+    }
+}

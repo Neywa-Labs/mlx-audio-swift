@@ -119,6 +119,9 @@ public enum STT {
         case "voxtral_realtime":
             if let directory { return try VoxtralRealtimeModel.fromDirectory(directory) }
             return try await VoxtralRealtimeModel.fromPretrained(modelRepo, cache: cache)
+        case "cohere_asr_v2":
+            if let directory { return try await CohereTranscribe2Model.fromModelDirectory(directory) }
+            return try await CohereTranscribe2Model.fromPretrained(modelRepo, cache: cache)
         case "cohere_asr", "cohere":
             if let directory { return try CohereTranscribeModel.fromDirectory(directory) }
             return try await CohereTranscribeModel.fromPretrained(modelRepo, cache: cache)
@@ -218,6 +221,9 @@ public enum STT {
             return lower.contains("realtime") ? "voxtral_realtime" : "voxtral"
         }
         if lower.contains("cohere") {
+            if lower.contains("transcribe-2") || lower.contains("asr-v2") || lower.contains("asr_v2") {
+                return "cohere_asr_v2"
+            }
             return "cohere_asr"
         }
         if lower.contains("parakeet") {
