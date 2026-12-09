@@ -52,7 +52,10 @@ public enum DramaBoxError: Error, LocalizedError, Sendable {
 /// DramaBox-only sampling knobs. Autoregressive `GenerateParameters`
 /// (`maxTokens`, `temperature`, `topP`, …) are ignored.
 public struct DramaBoxGenerateConfig: Sendable {
-    public var durationSeconds: Float
+    /// Length of the generated clip. `nil` estimates it from the prompt's spoken
+    /// text and cues, times `durationMultiplier`, as mlx-audio does.
+    public var durationSeconds: Float?
+    public var durationMultiplier: Float
     public var cfgScale: Float
     public var stgScale: Float
     /// `nil` means auto: `autoRescaleForCfg(cfgScale)` (0.3 when cfg=2.5).
@@ -67,7 +70,8 @@ public struct DramaBoxGenerateConfig: Sendable {
     public var referenceSampleRate: Int?
 
     public init(
-        durationSeconds: Float = 5.0,
+        durationSeconds: Float? = nil,
+        durationMultiplier: Float = 1.1,
         cfgScale: Float = 2.5,
         stgScale: Float = 1.5,
         rescaleScale: Float? = nil,
@@ -80,6 +84,7 @@ public struct DramaBoxGenerateConfig: Sendable {
         referenceSampleRate: Int? = nil
     ) {
         self.durationSeconds = durationSeconds
+        self.durationMultiplier = durationMultiplier
         self.cfgScale = cfgScale
         self.stgScale = stgScale
         self.rescaleScale = rescaleScale

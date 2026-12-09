@@ -66,6 +66,8 @@ let result = try await model.generate(
 )
 ```
 
+DramaBox renders a fixed-length clip, so the length has to fit the speech. Without `durationSeconds`, it is estimated from the text in double quotes, as mlx-audio does; `TTS.loadModel` and the CLI always estimate. Text without double quotes falls back to single quotes or the text after a colon, which can underestimate.
+
 The appautomaton pair, or local directories:
 
 ```swift
@@ -77,6 +79,7 @@ let local = try await DramaBoxModel.fromModelDirectory(audioDir, gemmaDir: gemma
 
 | Knob | Default |
 |------|---------|
+| `durationSeconds` | `nil` = estimated from the quoted speech and cues, × `durationMultiplier` (1.1) |
 | `cfgScale` | 2.5 |
 | `stgScale` | 1.5 (block 29; `0` skips the extra forward) |
 | `rescaleScale` | `nil` = auto → 0.3 when cfg=2.5 |

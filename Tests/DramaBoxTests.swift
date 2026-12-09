@@ -400,6 +400,33 @@ struct DramaBoxTests {
         }
     }
 
+    /// Expected values come from mlx-audio's `dramabox/duration.py`:
+    /// `estimate_speech_duration` and `resolve_generation_duration`.
+    @Test func durationEstimateMatchesMLXAudio() {
+        let cases: [(String, Float, Float)] = [
+            (#"A woman speaks clearly, "The weather today will be sunny.""#, 6.1, 6.7),
+            (
+                #"A man laughs heartily, then sighs and pauses, "Hahaha, you really got me there. I did not see that coming at all.""#,
+                11.8, 13.0
+            ),
+            ("Narrator: Once upon a time there was a fox.", 6.2, 6.8),
+            ("Hi.", 3.0, 3.3),
+            (
+                "It's six in the morning and the sky isn't very bright yet. Xiao Lin carries his surfboard and walks slowly down to the sea.",
+                6.3, 6.9
+            ),
+        ]
+        for (prompt, estimate, resolved) in cases {
+            #expect(abs(DramaBoxDuration.estimateSpeechDuration(prompt) - estimate) < 1e-4, "\(prompt)")
+            #expect(abs(DramaBoxDuration.resolve(prompt: prompt, requested: nil) - resolved) < 1e-4, "\(prompt)")
+        }
+    }
+
+    @Test func requestedDurationOverridesEstimate() {
+        #expect(DramaBoxDuration.resolve(prompt: "Hi.", requested: 12) == 12)
+        #expect(DramaBoxDuration.resolve(prompt: "Hi.", requested: 0) == 3.3)
+    }
+
     @Test func targetShapeFiveSecondsIs129Frames() {
         let shape = dramaBoxTargetShapeFromDuration(5.0)
         #expect(shape.batch == 1)
@@ -491,7 +518,8 @@ struct DramaBoxTests {
 
     @Test func generateConfigDefaultsMatchWarmServer() {
         let config = DramaBoxGenerateConfig()
-        #expect(config.durationSeconds == 5)
+        #expect(config.durationSeconds == nil)
+        #expect(config.durationMultiplier == 1.1)
         #expect(config.cfgScale == 2.5)
         #expect(config.stgScale == 1.5)
         #expect(config.steps == 30)

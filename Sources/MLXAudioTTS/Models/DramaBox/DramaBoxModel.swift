@@ -163,7 +163,12 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
             aCtxNeg = negativeACtx
         }
 
-        let target = dramaBoxTargetShapeFromDuration(config.durationSeconds)
+        let durationSeconds = DramaBoxDuration.resolve(
+            prompt: prompt,
+            requested: config.durationSeconds,
+            multiplier: config.durationMultiplier
+        )
+        let target = dramaBoxTargetShapeFromDuration(durationSeconds)
         let shape = DramaBoxAudioLatentShape(target)
         let patchifier = DramaBoxAudioPatchifier()
         let tools = DramaBoxAudioLatentTools(patchifier: patchifier, targetShape: shape)
@@ -219,7 +224,7 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
         return DramaBoxResult(
             waveform: stereo.materialized(),
             sampleRate: sampleRate,
-            durationSeconds: config.durationSeconds,
+            durationSeconds: durationSeconds,
             settings: config
         )
     }
