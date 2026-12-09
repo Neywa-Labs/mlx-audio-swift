@@ -161,7 +161,7 @@ public class ForceAlignProcessor {
     /// Tokenize space-separated languages (English, etc.).
     public func tokenizeSpaceLang(_ text: String) -> [String] {
         var tokens: [String] = []
-        for seg in text.split(separator: " ") {
+        for seg in text.split(whereSeparator: \.isWhitespace) {
             let cleaned = cleanToken(String(seg))
             if !cleaned.isEmpty {
                 tokens.append(contentsOf: splitSegmentWithChinese(cleaned))
@@ -406,12 +406,16 @@ public class Qwen3ForcedAlignerModel: Module {
     // MARK: - Audio Preprocessing
 
     public func preprocessAudio(_ audio: MLXArray) -> (MLXArray, MLXArray, Int) {
+        // Compute mel spectrogram (must match Qwen3ASR and transformers'
+        // WhisperFeatureExtractor: slaney mel scale + periodic hann window)
         let melSpec = MLXAudioCore.computeMelSpectrogram(
             audio: audio,
             sampleRate: 16000,
             nFft: 400,
             hopLength: 160,
-            nMels: config.audioConfig.numMelBins
+            nMels: config.audioConfig.numMelBins,
+            melScale: .slaney,
+            hannPeriodic: true
         )
 
         let transposed = melSpec.transposed(1, 0)
