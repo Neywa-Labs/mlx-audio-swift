@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import HuggingFace
 import MLX
@@ -355,6 +356,48 @@ struct DramaBoxTests {
             state: checkpoint.state,
             transposeConvWeights: checkpoint.convWeightsNeedTranspose
         )
+    }
+
+    /// Generates a short clip from local checkpoints. Set `MLXAUDIO_DRAMABOX_MODEL_DIR`
+    /// and `MLXAUDIO_DRAMABOX_GEMMA_DIR`; `MLXAUDIO_DRAMABOX_OUTPUT` also writes a WAV.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MLXAUDIO_DRAMABOX_MODEL_DIR"] != nil
+        && ProcessInfo.processInfo.environment["MLXAUDIO_DRAMABOX_GEMMA_DIR"] != nil))
+    func realCheckpointGeneratesStereo() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let model = try await DramaBoxModel.fromModelDirectory(
+            URL(fileURLWithPath: environment["MLXAUDIO_DRAMABOX_MODEL_DIR"]!),
+            gemmaDir: URL(fileURLWithPath: environment["MLXAUDIO_DRAMABOX_GEMMA_DIR"]!)
+        )
+        var config = DramaBoxGenerateConfig.default
+        config.durationSeconds = 3
+        let result = try await model.generate(
+            prompt: #"A woman speaks clearly, "The weather today will be sunny.""#,
+            referenceAudio: nil,
+            config: config
+        )
+        let audio = result.waveform
+        #expect(audio.ndim == 2)
+        #expect(audio.dim(1) == 2)
+        #expect(audio.dim(0) > 48_000 * 2)
+        let peak = MLX.abs(audio).max().item(Float.self)
+        #expect(peak > 0.01 && peak <= 1.0001)
+
+        if let output = environment["MLXAUDIO_DRAMABOX_OUTPUT"] {
+            let frames = audio.dim(0)
+            let interleaved = audio.asArray(Float.self)
+            let format = try #require(AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false
+            ))
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+            buffer.frameLength = AVAudioFrameCount(frames)
+            let channels = try #require(buffer.floatChannelData)
+            for frame in 0..<frames {
+                channels[0][frame] = interleaved[frame * 2]
+                channels[1][frame] = interleaved[frame * 2 + 1]
+            }
+            let file = try AVAudioFile(forWriting: URL(fileURLWithPath: output), settings: format.settings)
+            try file.write(from: buffer)
+        }
     }
 
     @Test func targetShapeFiveSecondsIs129Frames() {
