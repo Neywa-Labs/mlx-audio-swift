@@ -1,0 +1,5 @@
+// Match the precise Metal arithmetic used by Python MLX. Apply this configuration
+// to the entire Xcode build, including the mlx-swift Cmlx dependency target.
+MTL_FAST_MATH = NO
+MTL_MATH_MODE = SAFE
+MTL_MATH_FP32_FUNCTIONS = PRECISE

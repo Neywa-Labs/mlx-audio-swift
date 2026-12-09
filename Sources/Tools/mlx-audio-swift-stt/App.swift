@@ -9,6 +9,7 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
     case missingTextForForcedAlignment
     case streamUnsupportedForForcedAligner
     case invalidGenKwargs(String)
+    case cohereOptionsUnsupported
 
     var errorDescription: String? { description }
 
@@ -24,6 +25,8 @@ enum AppError: Error, LocalizedError, CustomStringConvertible {
             "--stream is not supported for forced aligner models."
         case .invalidGenKwargs(let value):
             "Invalid --gen-kwargs JSON: \(value)"
+        case .cohereOptionsUnsupported:
+            "--word-timestamps and --transcript-mode require Cohere Transcribe 2."
         }
     }
 }
@@ -83,6 +86,12 @@ private struct Options {
     var chunkDuration: Float = 30.0
     var frameThreshold = 25
     var stream = false
+    var wordTimestamps = false
+    var transcriptMode: CohereTranscribe2Options.TranscriptMode?
+
+    var cohereOptions: CohereTranscribe2Options {
+        .init(transcriptMode: transcriptMode ?? .verbatim, wordTimestamps: wordTimestamps)
+    }
     var prefillStepSize = 2048
     var genKwargsRaw: String? = nil
     var text = ""
@@ -140,6 +149,14 @@ private struct Options {
                 options.frameThreshold = value
             case "--stream":
                 options.stream = true
+            case "--word-timestamps":
+                options.wordTimestamps = true
+            case "--transcript-mode":
+                guard let v = it.next() else { throw CLIError.missingValue(arg) }
+                guard let mode = CohereTranscribe2Options.TranscriptMode(rawValue: v.lowercased()) else {
+                    throw CLIError.invalidValue(arg, v)
+                }
+                options.transcriptMode = mode
             case "--prefill-step-size":
                 guard let v = it.next() else { throw CLIError.missingValue(arg) }
                 guard let value = Int(v) else { throw CLIError.invalidValue(arg, v) }
@@ -200,6 +217,15 @@ private struct Options {
                 if let v = asInt(value) { topK = v }
             case "stream":
                 if let v = value as? Bool { stream = v }
+            case "word_timestamps":
+                guard let v = value as? Bool else { throw CLIError.invalidValue(key, "\(value)") }
+                wordTimestamps = v
+            case "transcript_mode":
+                guard let v = value as? String,
+                      let mode = CohereTranscribe2Options.TranscriptMode(rawValue: v.lowercased()) else {
+                    throw CLIError.invalidValue(key, "\(value)")
+                }
+                transcriptMode = mode
             case "text":
                 if let v = value as? String { text = v }
             case "verbose":
@@ -241,6 +267,8 @@ private struct Options {
               --chunk-duration <float>      Chunk duration seconds. Default: 30.0
               --frame-threshold <int>       Accepted for compatibility (currently unused). Default: 25
               --stream                      Stream token output while generating
+              --word-timestamps             Include word times in JSON segments (Cohere Transcribe 2)
+              --transcript-mode <mode>      verbatim (default) or clean (Cohere Transcribe 2)
               --prefill-step-size <int>     Accepted for compatibility (currently unused). Default: 2048
               --gen-kwargs <json>           Additional kwargs JSON.
                                             Recognized keys: max_tokens, language, chunk_duration,
@@ -248,7 +276,7 @@ private struct Options {
                                             repetition_penalty (Float, default 1.0 = greedy),
                                             repetition_context_size (Int, default 32),
                                             stream, text, verbose, prefill_step_size,
-                                            frame_threshold
+                                            frame_threshold, word_timestamps, transcript_mode
               --text <text>                 Alignment text (required for forced aligner models)
               -h, --help                    Show this help
             """
@@ -277,7 +305,14 @@ enum App {
 
         let model = try await loadModel(repo: options.model)
         let (inputSampleRate, inputAudio) = try loadAudioArray(from: inputURL)
-        let audio = try prepareAudioForSTT(inputAudio, inputSampleRate: inputSampleRate, targetSampleRate: model.sampleRate)
+        let audio: MLXArray
+        var cohereOptions = options.cohereOptions
+        if case .stt(let sttModel) = model, sttModel is CohereTranscribe2Model {
+            audio = inputAudio
+            cohereOptions.inputSampleRate = inputSampleRate
+        } else {
+            audio = try prepareAudioForSTT(inputAudio, inputSampleRate: inputSampleRate, targetSampleRate: model.sampleRate)
+        }
 
         let startTime = CFAbsoluteTimeGetCurrent()
 
@@ -300,6 +335,9 @@ enum App {
         let output: STTOutput
         switch model {
         case .stt(let sttModel):
+            if (options.wordTimestamps || options.transcriptMode != nil) && !(sttModel is CohereTranscribe2Model) {
+                throw AppError.cohereOptionsUnsupported
+            }
             var params = sttModel.defaultGenerationParameters
             params = STTGenerateParameters(
                 maxTokens: options.maxTokens,
@@ -307,7 +345,7 @@ enum App {
                 topP: options.topP ?? params.topP,
                 topK: options.topK ?? params.topK,
                 verbose: options.verbose,
-                language: normalizeLanguage(options.language),
+                language: sttModel is CohereTranscribe2Model ? options.language : normalizeLanguage(options.language),
                 chunkDuration: options.chunkDuration,
                 minChunkDuration: options.minChunkDuration ?? params.minChunkDuration,
                 repetitionPenalty: options.repetitionPenalty ?? params.repetitionPenalty,
@@ -316,12 +354,16 @@ enum App {
             )
 
             if options.stream {
-                output = try await runStreaming(model: sttModel, audio: audio, parameters: params)
+                output = try await runStreaming(model: sttModel, audio: audio, parameters: params,
+                                                cohereOptions: cohereOptions)
+            } else if let cohere = sttModel as? CohereTranscribe2Model {
+                output = try cohere.generate(audio: audio, generationParameters: params, options: cohereOptions)
             } else {
                 output = sttModel.generate(audio: audio, generationParameters: params)
             }
 
         case .forcedAligner(let aligner):
+            if options.wordTimestamps || options.transcriptMode != nil { throw AppError.cohereOptionsUnsupported }
             if options.stream {
                 throw AppError.streamUnsupportedForForcedAligner
             }
@@ -358,7 +400,7 @@ enum App {
             print(String(format: "Prompt: %d tokens, %.3f tokens-per-sec", output.promptTokens, output.promptTps))
             print(String(format: "Generation: %d tokens, %.3f tokens-per-sec", output.generationTokens, output.generationTps))
             print(String(format: "Peak memory: %.2f GB", output.peakMemoryUsage))
-            if !output.text.isEmpty {
+            if !options.stream, !output.text.isEmpty {
                 print("Transcription:\n\(output.text.prefix(500))")
             }
         }
@@ -367,7 +409,8 @@ enum App {
     private static func runStreaming(
         model: any STTGenerationModel,
         audio: MLXArray,
-        parameters: STTGenerateParameters
+        parameters: STTGenerateParameters,
+        cohereOptions: CohereTranscribe2Options
     ) async throws -> STTOutput {
         // Voxtral Realtime has a true online streaming session — feed audio as it
         // arrives (480 ms chunks ~ the model's native transcription delay) instead of
@@ -391,7 +434,10 @@ enum App {
         var streamedText = ""
         var emittedToken = false
 
-        for try await event in model.generateStream(audio: audio, generationParameters: parameters) {
+        let stream = (model as? CohereTranscribe2Model).map {
+            $0.generateStream(audio: audio, generationParameters: parameters, options: cohereOptions)
+        } ?? model.generateStream(audio: audio, generationParameters: parameters)
+        for try await event in stream {
             switch event {
             case .token(let token):
                 emittedToken = true
@@ -410,6 +456,7 @@ enum App {
         }
 
         if let finalOutput {
+            if !emittedToken, !finalOutput.text.isEmpty { print(finalOutput.text) }
             return finalOutput
         }
 
