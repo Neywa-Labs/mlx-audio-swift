@@ -354,7 +354,11 @@ final class DramaBoxAudioVAE: Module {
     }
 }
 
-func loadDramaBoxAudioVAEWeights(_ model: DramaBoxAudioVAE, state: [String: MLXArray]) throws {
+func loadDramaBoxAudioVAEWeights(
+    _ model: DramaBoxAudioVAE,
+    state: [String: MLXArray],
+    transposeConvWeights: Bool = true
+) throws {
     let prefix = "audio_vae."
     var sub: [String: MLXArray] = [:]
     for (key, value) in state where key.hasPrefix(prefix) {
@@ -365,7 +369,7 @@ func loadDramaBoxAudioVAEWeights(_ model: DramaBoxAudioVAE, state: [String: MLXA
                 .replacingOccurrences(of: "std-of-means", with: "std_of_means")
         }
         var tensor = value
-        if tensor.ndim == 4 && tail.hasSuffix(".weight") {
+        if transposeConvWeights && tensor.ndim == 4 && tail.hasSuffix(".weight") {
             tensor = tensor.transposed(0, 2, 3, 1)
         }
         sub[tail] = tensor

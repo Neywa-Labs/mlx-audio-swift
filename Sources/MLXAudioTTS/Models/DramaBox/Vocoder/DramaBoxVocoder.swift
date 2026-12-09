@@ -485,13 +485,17 @@ final class DramaBoxVocoderWithBWE: Module {
     }
 }
 
-func loadDramaBoxVocoderWeights(_ model: DramaBoxVocoderWithBWE, state: [String: MLXArray]) throws {
+func loadDramaBoxVocoderWeights(
+    _ model: DramaBoxVocoderWithBWE,
+    state: [String: MLXArray],
+    transposeConvWeights: Bool = true
+) throws {
     let prefix = "vocoder."
     var sub: [String: MLXArray] = [:]
     for (key, value) in state where key.hasPrefix(prefix) {
         let tail = String(key.dropFirst(prefix.count))
         var tensor = value
-        if tensor.ndim == 3 && tail.hasSuffix(".weight") {
+        if transposeConvWeights && tensor.ndim == 3 && tail.hasSuffix(".weight") {
             if tail.contains(".ups.") {
                 tensor = tensor.transposed(1, 2, 0)
             } else {

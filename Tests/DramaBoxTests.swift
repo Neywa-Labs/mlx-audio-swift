@@ -10,8 +10,9 @@ import Testing
 @Suite("DramaBox")
 struct DramaBoxTests {
     @Test func defaultReposAndModelType() {
-        #expect(dramaBoxDefaultAudioRepository == "appautomaton/dramabox-tts-3.3b-bf16-mlx")
-        #expect(dramaBoxDefaultGemmaRepository == "appautomaton/gemma-3-12b-it-backbone-4bit-mlx")
+        #expect(dramaBoxDefaultAudioRepository == "mlx-community/ResembleAI-Dramabox")
+        #expect(dramaBoxDefaultGemmaRepository == "mlx-community/gemma-3-12b-it-8bit")
+        #expect(TTS.resolveModelType(modelRepo: dramaBoxDefaultAudioRepository) == "dramabox")
         #expect(Repo.ID(rawValue: "dramabox") == nil)
         #expect(
             TTS.resolveModelType(modelRepo: "appautomaton/dramabox-tts-3.3b-bf16-mlx") == "dramabox"
@@ -191,95 +192,169 @@ struct DramaBoxTests {
         #expect(MLX.allClose(out.hiddenStates[0], expected, atol: 1e-4).item(Bool.self))
     }
 
-    @Test func resolverUsesExistingLocalDirectory() throws {
+    private static func makeCheckpointDirectory(files: [String], config: String = "{}") throws -> URL {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dramabox-local-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("dramabox-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data(config.utf8).write(to: directory.appendingPathComponent("config.json"))
+        for name in files {
+            try Data([1, 2, 3]).write(to: directory.appendingPathComponent(name))
+        }
+        return directory
+    }
+
+    @Test func detectsOriginalLayout() throws {
+        let directory = try Self.makeCheckpointDirectory(
+            files: [dramaBoxDiTWeightFile, dramaBoxAudioComponentsFile]
+        )
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        try Data("{}".utf8).write(to: directory.appendingPathComponent("config.json"))
-        try Data([1, 2, 3]).write(to: directory.appendingPathComponent(dramaBoxDiTWeightFile))
-        try Data([1, 2, 3]).write(
-            to: directory.appendingPathComponent(dramaBoxAudioComponentsFile)
-        )
-
+        #expect(DramaBoxWeights.isLocalCheckpointDirectory(directory))
+        #expect(DramaBoxCheckpointLayout.detect(in: directory) == .original)
         #expect(
-            DramaBoxWeights.isLocalCheckpointDirectory(
-                directory,
-                requiredFiles: DramaBoxWeights.audioRequiredFiles
-            )
+            DramaBoxWeights.gemmaRepository(for: directory, layout: .original)
+                == dramaBoxAppAutomatonGemmaRepository
         )
-        #expect(TTS.resolveModelType(modelRepo: directory.path) == nil || true)
     }
 
-    @Test func resolverFindsHubSnapshotLayout() throws {
-        let cacheDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dramabox-hub-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: cacheDir) }
+    @Test func detectsMLXAudioLayoutAndReadsItsTextEncoder() throws {
+        let directory = try Self.makeCheckpointDirectory(
+            files: ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"],
+            config: #"{"model_type": "dramabox-tts", "text_encoder": "mlx-community/gemma-3-12b-it-4bit"}"#
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-        let cache = HubCache(cacheDirectory: cacheDir)
-        let repoID = try #require(Repo.ID(rawValue: "appautomaton/dramabox-tts-3.3b-bf16-mlx"))
-        let repoDir = cache.repoDirectory(repo: repoID, kind: .model)
-        let revision = "abc123"
-        let snapshot = repoDir.appendingPathComponent("snapshots").appendingPathComponent(revision)
-        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(
-            at: repoDir.appendingPathComponent("refs"),
-            withIntermediateDirectories: true
+        #expect(DramaBoxCheckpointLayout.detect(in: directory) == .mlxAudio)
+        #expect(
+            DramaBoxWeights.gemmaRepository(for: directory, layout: .mlxAudio)
+                == "mlx-community/gemma-3-12b-it-4bit"
         )
-        try Data("abc123".utf8).write(to: repoDir.appendingPathComponent("refs/main"))
-        try Data("{\"model_type\":\"dramabox-tts\"}".utf8).write(
-            to: snapshot.appendingPathComponent("config.json")
-        )
-        try Data([1]).write(to: snapshot.appendingPathComponent(dramaBoxDiTWeightFile))
-        try Data([1]).write(to: snapshot.appendingPathComponent(dramaBoxAudioComponentsFile))
-
-        let resolved = try #require(
-            DramaBoxWeights.existingCachedDirectory(
-                repoID: repoID,
-                requiredFiles: DramaBoxWeights.audioRequiredFiles,
-                cache: cache
-            )
-        )
-        #expect(resolved.standardizedFileURL.path == snapshot.standardizedFileURL.path)
     }
 
-    @Test func resolverPrefersHubSnapshotOverMlxAudioCopy() throws {
-        let cacheDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dramabox-prefer-hub-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: cacheDir) }
+    @Test func mlxAudioLayoutFallsBackToDefaultTextEncoder() throws {
+        let directory = try Self.makeCheckpointDirectory(files: ["model.safetensors"])
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-        let cache = HubCache(cacheDirectory: cacheDir)
-        let repoID = try #require(Repo.ID(rawValue: "appautomaton/dramabox-tts-3.3b-bf16-mlx"))
-        let snapshot = cache.repoDirectory(repo: repoID, kind: .model)
-            .appendingPathComponent("snapshots/abc123")
-        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
-        try Data("{\"model_type\":\"dramabox-tts\"}".utf8).write(
-            to: snapshot.appendingPathComponent("config.json")
+        #expect(DramaBoxCheckpointLayout.detect(in: directory) == .mlxAudio)
+        #expect(
+            DramaBoxWeights.gemmaRepository(for: directory, layout: .mlxAudio)
+                == dramaBoxDefaultGemmaRepository
         )
-        try Data([1]).write(to: snapshot.appendingPathComponent(dramaBoxDiTWeightFile))
-        try Data([1]).write(to: snapshot.appendingPathComponent(dramaBoxAudioComponentsFile))
+    }
 
-        let mlxAudio = cache.cacheDirectory
-            .appendingPathComponent("mlx-audio")
-            .appendingPathComponent("appautomaton_dramabox-tts-3.3b-bf16-mlx")
-        try FileManager.default.createDirectory(at: mlxAudio, withIntermediateDirectories: true)
-        try Data("{\"model_type\":\"dramabox-tts\"}".utf8).write(
-            to: mlxAudio.appendingPathComponent("config.json")
-        )
-        try Data([2]).write(to: mlxAudio.appendingPathComponent(dramaBoxDiTWeightFile))
-        try Data([2]).write(to: mlxAudio.appendingPathComponent(dramaBoxAudioComponentsFile))
+    @Test func directoryWithoutWeightsHasNoLayout() throws {
+        let directory = try Self.makeCheckpointDirectory(files: [])
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-        let resolved = try #require(
-            DramaBoxWeights.existingCachedDirectory(
-                repoID: repoID,
-                requiredFiles: DramaBoxWeights.audioRequiredFiles,
-                cache: cache
-            )
+        #expect(!DramaBoxWeights.isLocalCheckpointDirectory(directory))
+        #expect(DramaBoxCheckpointLayout.detect(in: directory) == nil)
+    }
+
+    /// The inverse of `_rename_key` in mlx-audio's `dramabox/convert.py`.
+    @Test func mlxAudioKeysMapToOriginalNames() {
+        let cases: [(String, String?)] = [
+            (
+                "transformer.audio_adaln_single.emb.timestep_embedder.linear_1.bias",
+                "model.diffusion_model.audio_adaln_single.emb.timestep_embedder.linear_1.bias"
+            ),
+            (
+                "text_conditioner.audio_connector.transformer_1d_blocks.0.attn1.to_q.weight",
+                "model.diffusion_model.audio_embeddings_connector.transformer_1d_blocks.0.attn1.to_q.weight"
+            ),
+            (
+                "text_conditioner.feature_extractor.audio_aggregate_embed.weight",
+                "text_embedding_projection.audio_aggregate_embed.weight"
+            ),
+            (
+                "text_conditioner.text_embedding_projection.aggregate_embed.weight",
+                "text_embedding_projection.aggregate_embed.weight"
+            ),
+            (
+                "audio_vae.decoder.per_channel_statistics.mean_of_means",
+                "audio_vae.per_channel_statistics.mean_of_means"
+            ),
+            ("audio_vae.encoder.per_channel_statistics.std_of_means", nil),
+            ("audio_vae.decoder.conv_in.conv.weight", "audio_vae.decoder.conv_in.conv.weight"),
+            ("vocoder.vocoder.conv_pre.weight", "vocoder.vocoder.conv_pre.weight"),
+        ]
+        for (key, expected) in cases {
+            #expect(DramaBoxWeights.originalKey(forMLXAudioKey: key) == expected, "\(key)")
+        }
+    }
+
+    @Test func fullGemmaCheckpointKeepsOnlyTheTextModel() {
+        let one = MLXArray([Float(1)])
+        let full: [String: MLXArray] = [
+            "language_model.model.embed_tokens.weight": one,
+            "language_model.model.layers.0.self_attn.q_proj.scales": one,
+            "language_model.model.norm.weight": one,
+            "vision_tower.vision_model.embeddings.patch_embedding.weight": one,
+            "multi_modal_projector.mm_soft_emb_norm.weight": one,
+        ]
+        let text = DramaBoxWeights.gemmaTextWeights(full)
+        #expect(Set(text.keys) == ["embed_tokens.weight", "layers.0.self_attn.q_proj.scales", "norm.weight"])
+
+        let backbone: [String: MLXArray] = ["embed_tokens.weight": one, "norm.weight": one]
+        #expect(Set(DramaBoxWeights.gemmaTextWeights(backbone).keys) == Set(backbone.keys))
+    }
+
+    /// `mlx-community/gemma-3-12b-it-8bit` only lists values that differ from the
+    /// transformers defaults.
+    @Test func gemmaConfigFillsTransformersDefaults() throws {
+        let payload: [String: Any] = [
+            "quantization": ["group_size": 64, "bits": 8],
+            "text_config": [
+                "hidden_size": 3840,
+                "intermediate_size": 15360,
+                "model_type": "gemma3_text",
+                "num_attention_heads": 16,
+                "num_hidden_layers": 48,
+                "num_key_value_heads": 8,
+                "rope_scaling": ["factor": 8.0, "rope_type": "linear"],
+                "sliding_window": 1024,
+            ],
+        ]
+        let cfg = try DramaBoxGemmaTextConfig.fromJSONObject(payload)
+        #expect(cfg.headDim == 256)
+        #expect(cfg.vocabSize == 262_208)
+        #expect(cfg.queryPreAttnScalar == 256)
+        #expect(cfg.slidingWindowPattern == 6)
+        #expect(cfg.quantization?.bits == 8)
+        #expect(cfg.quantization?.groupSize == 64)
+    }
+
+    @Test func melWindowIsPeriodicHann() {
+        let size = 8
+        let window = DramaBoxAudioProcessor().window.asArray(Float.self)
+        #expect(window.count == 1024)
+        let small = hanningWindow(size: size, periodic: true).asArray(Float.self)
+        for n in 0..<size {
+            let expected = 0.5 - 0.5 * cos(2 * Float.pi * Float(n) / Float(size))
+            #expect(abs(small[n] - expected) < 1e-6)
+        }
+    }
+
+    /// Loads a real audio checkpoint, in either layout, into every DramaBox module.
+    /// Set `MLXAUDIO_DRAMABOX_MODEL_DIR` to a local copy of either repo.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MLXAUDIO_DRAMABOX_MODEL_DIR"] != nil))
+    func realCheckpointLoadsIntoEveryModule() throws {
+        let directory = URL(
+            fileURLWithPath: ProcessInfo.processInfo.environment["MLXAUDIO_DRAMABOX_MODEL_DIR"]!
         )
-        #expect(resolved.standardizedFileURL.path == snapshot.standardizedFileURL.path)
+        let checkpoint = try DramaBoxWeights.loadAudioCheckpoint(from: directory)
+        try loadDramaBoxFeatureExtractorWeights(DramaBoxFeatureExtractor(), state: checkpoint.state)
+        try loadDramaBoxConnectorWeights(DramaBoxEmbeddings1DConnector(), state: checkpoint.state)
+        try loadDramaBoxDiTWeights(DramaBoxLTXModel(), state: checkpoint.state)
+        try loadDramaBoxAudioVAEWeights(
+            DramaBoxAudioVAE(),
+            state: checkpoint.state,
+            transposeConvWeights: checkpoint.convWeightsNeedTranspose
+        )
+        try loadDramaBoxVocoderWeights(
+            DramaBoxVocoderWithBWE(),
+            state: checkpoint.state,
+            transposeConvWeights: checkpoint.convWeightsNeedTranspose
+        )
     }
 
     @Test func targetShapeFiveSecondsIs129Frames() {
@@ -382,20 +457,6 @@ struct DramaBoxTests {
         #expect(abs(config.resolvedRescaleScale - 0.3) < 1e-6)
     }
 
-    @Test func stereoWriterDoesNotDownmix() throws {
-        let left: [Float] = [0.1, 0.2, 0.3]
-        let right: [Float] = [-0.1, -0.2, -0.3]
-        let audio = stacked([MLXArray(left), MLXArray(right)], axis: 0)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dramabox-stereo-\(UUID().uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try saveAudioArray(audio, sampleRate: 48_000, to: url)
-        let channels = try planarAudioChannels(audio)
-        #expect(channels.count == 2)
-        #expect(channels[0] == left)
-        #expect(channels[1] == right)
-    }
-
     @Test func stgDisabledGuiderDoesNotNeedPtb() {
         let params = DramaBoxGuiderParams(cfgScale: 2.5, stgScale: 0, rescaleScale: 0.3)
         #expect(!params.needsPtb)
@@ -408,13 +469,13 @@ struct DramaBoxTests {
     }
 
     @Test func realGemmaTokenizerFromHubCacheHasNoChatTemplate() async throws {
-        guard
-            let gemmaDir = DramaBoxWeights.existingCachedDirectory(
-                repoID: try #require(Repo.ID(rawValue: dramaBoxDefaultGemmaRepository)),
-                requiredFiles: [],
-                cache: .default
-            )
-        else {
+        let mlxAudioCache = HubCache.default.cacheDirectory.appendingPathComponent("mlx-audio")
+        let candidates = [dramaBoxDefaultGemmaRepository, dramaBoxAppAutomatonGemmaRepository].map {
+            mlxAudioCache.appendingPathComponent($0.replacingOccurrences(of: "/", with: "_"))
+        }
+        guard let gemmaDir = candidates.first(where: {
+            DramaBoxWeights.fileExistsAndNonEmpty($0.appendingPathComponent("tokenizer.json"))
+        }) else {
             return
         }
         let tokenizer = try await LTXVGemmaTokenizer.fromDirectory(gemmaDir)

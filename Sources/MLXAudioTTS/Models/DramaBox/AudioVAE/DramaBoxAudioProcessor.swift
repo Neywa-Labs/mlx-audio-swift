@@ -35,7 +35,7 @@ struct DramaBoxAudioProcessor {
         self.nMels = nMels
         self.fMin = fMin
         self.fMax = fMax ?? Float(targetSampleRate) / 2
-        self.window = dramaBoxPeriodicHann(winLength)
+        self.window = hanningWindow(size: winLength, periodic: true)
         self.melFilterbank = melFilters(
             sampleRate: targetSampleRate,
             nFft: nFft,
@@ -78,14 +78,6 @@ struct DramaBoxAudioProcessor {
         let stackedMel = stacked(mels, axis: 0)
         return stackedMel.reshaped(B, C, stackedMel.dim(1), stackedMel.dim(-1))
     }
-}
-
-func dramaBoxPeriodicHann(_ size: Int) -> MLXArray {
-    var window = [Float](repeating: 0, count: size)
-    for n in 0..<size {
-        window[n] = 0.5 - 0.5 * cos(2 * Float.pi * Float(n) / Float(size))
-    }
-    return MLXArray(window)
 }
 
 func dramaBoxResampleLastAxis(_ waveform: MLXArray, from source: Int, to target: Int) throws -> MLXArray {

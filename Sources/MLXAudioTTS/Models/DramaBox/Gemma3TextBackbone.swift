@@ -1,7 +1,7 @@
 import Foundation
 @preconcurrency import MLX
 @preconcurrency import MLXFast
-@preconcurrency import MLXLMCommon
+import MLXAudioCore
 import MLXNN
 
 /// Gemma 3 RMSNorm: fp32 rsqrt, then multiply by `(1 + weight)`.

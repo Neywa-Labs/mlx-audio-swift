@@ -1,9 +1,14 @@
 import Foundation
 @preconcurrency import MLX
-@preconcurrency import MLXLMCommon
+import MLXAudioCore
 
-public let dramaBoxDefaultAudioRepository = "appautomaton/dramabox-tts-3.3b-bf16-mlx"
-public let dramaBoxDefaultGemmaRepository = "appautomaton/gemma-3-12b-it-backbone-4bit-mlx"
+public let dramaBoxDefaultAudioRepository = "mlx-community/ResembleAI-Dramabox"
+public let dramaBoxDefaultGemmaRepository = "mlx-community/gemma-3-12b-it-8bit"
+
+/// App Automaton's conversion keeps Resemble AI's original file names and tensor layout,
+/// and pairs it with a text-only 4-bit Gemma backbone.
+public let dramaBoxAppAutomatonAudioRepository = "appautomaton/dramabox-tts-3.3b-bf16-mlx"
+public let dramaBoxAppAutomatonGemmaRepository = "appautomaton/gemma-3-12b-it-backbone-4bit-mlx"
 
 public let dramaBoxDiTWeightFile = "dramabox-dit-v1.safetensors"
 public let dramaBoxAudioComponentsFile = "dramabox-audio-components.safetensors"
@@ -201,8 +206,10 @@ public struct DramaBoxGemmaTextConfig: Sendable {
             numHiddenLayers: try requireInt("num_hidden_layers"),
             numAttentionHeads: try requireInt("num_attention_heads"),
             numKeyValueHeads: try requireInt("num_key_value_heads"),
-            headDim: try requireInt("head_dim"),
-            vocabSize: try requireInt("vocab_size"),
+            // Full Gemma 3 configs only list values that differ from the
+            // transformers defaults, so these two may be absent.
+            headDim: (try? requireInt("head_dim")) ?? 256,
+            vocabSize: (try? requireInt("vocab_size")) ?? 262_208,
             rmsNormEps: Float(text["rms_norm_eps"] as? Double ?? 1e-6),
             ropeTheta: Float(text["rope_theta"] as? Double ?? 1_000_000),
             ropeLocalBaseFreq: Float(text["rope_local_base_freq"] as? Double ?? 10_000),
@@ -227,14 +234,14 @@ public struct DramaBoxGemmaTextConfig: Sendable {
 }
 
 public struct DramaBoxResult: Sendable {
-    /// Stereo waveform `[2, T]` float32 in `[-1, 1]`.
-    public var waveform: MLXArray
+    /// Stereo waveform, shape (frames, 2), float32 in `[-1, 1]`.
+    public var waveform: MaterializedArray
     public var sampleRate: Int
     public var durationSeconds: Float
     public var settings: DramaBoxGenerateConfig
 
     public init(
-        waveform: MLXArray,
+        waveform: MaterializedArray,
         sampleRate: Int = 48_000,
         durationSeconds: Float,
         settings: DramaBoxGenerateConfig

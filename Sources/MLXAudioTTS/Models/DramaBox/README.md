@@ -2,18 +2,18 @@
 
 Resemble AI [DramaBox](https://huggingface.co/ResembleAI/Dramabox) as a `SpeechGenerationModel`: a scene prompt is encoded by a **headless Gemma 3 12B** backbone (all hidden states, no chat template), then an LTX flow-matching DiT, audio VAE, and BigVGAN+BWE vocoder render **48 kHz stereo**.
 
-This is not “Gemma generates tokens, then a vocoder speaks.” The Gemma checkpoint is an encoder only.
-
 ## Weights
 
-Supported pair (App Automaton MLX conversion). These are **not** interchangeable with `mlx-community/ResembleAI-Dramabox`.
+DramaBox needs two checkpoints: the audio stack (DiT, audio VAE, vocoder and text connector) and a Gemma 3 12B text encoder. Two conversions of the audio stack load:
 
-| Role | Hugging Face repo |
-|------|-------------------|
-| Audio stack (DiT + VAE + vocoder + connector) | [`appautomaton/dramabox-tts-3.3b-bf16-mlx`](https://huggingface.co/appautomaton/dramabox-tts-3.3b-bf16-mlx) |
-| Text encoder | [`appautomaton/gemma-3-12b-it-backbone-4bit-mlx`](https://huggingface.co/appautomaton/gemma-3-12b-it-backbone-4bit-mlx) |
+| Audio stack | Text encoder it loads by default |
+|-------------|----------------------------------|
+| [`mlx-community/ResembleAI-Dramabox`](https://huggingface.co/mlx-community/ResembleAI-Dramabox) (default) | [`mlx-community/gemma-3-12b-it-8bit`](https://huggingface.co/mlx-community/gemma-3-12b-it-8bit) |
+| [`appautomaton/dramabox-tts-3.3b-bf16-mlx`](https://huggingface.co/appautomaton/dramabox-tts-3.3b-bf16-mlx) | [`appautomaton/gemma-3-12b-it-backbone-4bit-mlx`](https://huggingface.co/appautomaton/gemma-3-12b-it-backbone-4bit-mlx) |
 
-Loaders accept a local directory or a Hugging Face repo id. If a Hub snapshot is already on disk (`~/.cache/huggingface/hub/models--org--name/snapshots/...`), that is used. Downloads go into that same Hub cache.
+Both hold the same weights. The mlx-community conversion, made by mlx-audio's `convert.py`, renames the tensors and stores convolutions in MLX layout; the loader reads either. The encoder comes from the audio repo's `config.json` (`text_encoder`) for the mlx-community conversion. Pass `gemmaRepo:` to use a different one. The appautomaton encoder is text-only and 4-bit, so it is about half the download of the 8-bit one.
+
+Loaders accept a local directory or a Hugging Face repo id.
 
 ## License
 
@@ -23,7 +23,7 @@ RE-USE / SEMamba voice-ref denoising (`denoiseRef = true`) is **out of scope for
 
 ## Memory
 
-mlx-speech documents ~15.7 GB persistent / ~17.3 GB peak. Target: macOS Apple Silicon with ~32 GB unified memory. English only. 48 kHz stereo `[2, T]`.
+mlx-speech documents ~15.7 GB persistent / ~17.3 GB peak with the 4-bit appautomaton encoder; the 8-bit encoder adds about 6 GB. Target: macOS Apple Silicon with ~32 GB unified memory. English only. 48 kHz stereo, shape (frames, 2).
 
 ## Prompt style
 
@@ -39,10 +39,9 @@ Optional ~10 s voice reference for cloning.
 
 ```swift
 import MLXAudioTTS
-import MLXAudioCore
 
 let model = try await TTS.loadModel(
-    modelRepo: "appautomaton/dramabox-tts-3.3b-bf16-mlx"
+    modelRepo: "mlx-community/ResembleAI-Dramabox"
 )
 
 let audio = try await model.generate(
@@ -53,8 +52,7 @@ let audio = try await model.generate(
     language: "English",
     generationParameters: GenerateParameters()
 )
-// audio shape [2, T] @ 48 kHz — do not downmix
-try saveAudioArray(audio, sampleRate: Double(model.sampleRate), to: outputURL)
+// Stereo samples, shape (frames, 2), at model.sampleRate (48,000 Hz).
 ```
 
 Rich path on the concrete type:
@@ -68,10 +66,11 @@ let result = try await model.generate(
 )
 ```
 
-Local directories (e.g. from mlx-speech testing):
+The appautomaton pair, or local directories:
 
 ```swift
-try await DramaBoxModel.fromModelDirectory(audioDir, gemmaDir: gemmaDir)
+let model = try await DramaBoxModel.fromPretrained("appautomaton/dramabox-tts-3.3b-bf16-mlx")
+let local = try await DramaBoxModel.fromModelDirectory(audioDir, gemmaDir: gemmaDir)
 ```
 
 ### Defaults (match mlx-speech)
@@ -93,7 +92,7 @@ try await DramaBoxModel.fromModelDirectory(audioDir, gemmaDir: gemmaDir)
 
 ```bash
 swift run mlx-audio-swift-tts \
-  --model appautomaton/dramabox-tts-3.3b-bf16-mlx \
+  --model mlx-community/ResembleAI-Dramabox \
   --text 'A woman speaks clearly, "The weather today will be sunny."' \
   --output dramabox.wav
 ```

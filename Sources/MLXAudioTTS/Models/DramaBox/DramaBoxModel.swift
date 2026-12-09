@@ -2,7 +2,6 @@ import Foundation
 import HuggingFace
 @preconcurrency import MLX
 import MLXAudioCore
-@preconcurrency import MLXLMCommon
 import MLXNN
 
 public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
@@ -33,57 +32,61 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
         self.generateConfig = generateConfig
     }
 
+    /// Loads DramaBox from a Hugging Face repo id or a local directory.
+    ///
+    /// - Parameters:
+    ///   - modelRepo: The audio stack: `mlx-community/ResembleAI-Dramabox` (default) or
+    ///     `appautomaton/dramabox-tts-3.3b-bf16-mlx`.
+    ///   - gemmaRepo: The Gemma 3 12B text encoder. `nil` picks the encoder the audio
+    ///     checkpoint was converted against.
     public static func fromPretrained(
         _ modelRepo: String = dramaBoxDefaultAudioRepository,
-        gemmaRepo: String = dramaBoxDefaultGemmaRepository,
+        gemmaRepo: String? = nil,
         cache: HubCache = .default,
         hfToken: String? = nil
     ) async throws -> DramaBoxModel {
-        let token = hfToken
-            ?? ProcessInfo.processInfo.environment["HF_TOKEN"]
-            ?? Bundle.main.object(forInfoDictionaryKey: "HF_TOKEN") as? String
-        let gemmaSpec = DramaBoxWeights.resolveGemmaRepository(gemmaRepo)
+        let token = resolvedHFToken(hfToken)
         let audioDir = try await DramaBoxWeights.resolveDirectory(
             spec: modelRepo,
-            requiredFiles: DramaBoxWeights.audioRequiredFiles,
             cache: cache,
             hfToken: token
         )
-        let gemmaDir = try await DramaBoxWeights.resolveGemmaDirectory(
-            spec: gemmaSpec,
-            cache: cache,
-            hfToken: token
-        )
-        return try await fromModelDirectory(audioDir, gemmaDir: gemmaDir)
+        return try await fromModelDirectory(audioDir, gemmaRepo: gemmaRepo, cache: cache, hfToken: token)
     }
 
+    /// Loads DramaBox from a local audio checkpoint directory. Without `gemmaDir`,
+    /// the text encoder is resolved from `gemmaRepo`, or from the checkpoint's layout.
     public static func fromModelDirectory(
         _ audioDir: URL,
         gemmaDir: URL? = nil,
+        gemmaRepo: String? = nil,
         cache: HubCache = .default,
         hfToken: String? = nil
     ) async throws -> DramaBoxModel {
+        guard let layout = DramaBoxCheckpointLayout.detect(in: audioDir) else {
+            throw DramaBoxError.missingCheckpoint(
+                audioDir,
+                "\(dramaBoxDiTWeightFile) + \(dramaBoxAudioComponentsFile), or model-*.safetensors"
+            )
+        }
         let resolvedGemmaDir: URL
         if let gemmaDir {
             resolvedGemmaDir = gemmaDir
         } else {
-            let token = hfToken
-                ?? ProcessInfo.processInfo.environment["HF_TOKEN"]
-                ?? Bundle.main.object(forInfoDictionaryKey: "HF_TOKEN") as? String
+            let spec = gemmaRepo?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? DramaBoxWeights.gemmaRepository(for: audioDir, layout: layout)
             resolvedGemmaDir = try await DramaBoxWeights.resolveGemmaDirectory(
-                spec: dramaBoxDefaultGemmaRepository,
+                spec: spec,
                 cache: cache,
-                hfToken: token
+                hfToken: resolvedHFToken(hfToken)
             )
         }
         print("Loading Gemma 3 backbone from \(resolvedGemmaDir.path)")
         let (gemma, _) = try DramaBoxGemma3TextBackbone.load(from: resolvedGemmaDir)
         let tokenizer = try await LTXVGemmaTokenizer.fromDirectory(resolvedGemmaDir)
 
-        let components = try DramaBoxWeights.loadSafetensors(
-            from: audioDir,
-            files: [dramaBoxAudioComponentsFile]
-        )
+        let checkpoint = try DramaBoxWeights.loadAudioCheckpoint(from: audioDir)
+        let components = checkpoint.state
         let featureExtractor = DramaBoxFeatureExtractor()
         try loadDramaBoxFeatureExtractorWeights(featureExtractor, state: components)
         let connector = DramaBoxEmbeddings1DConnector()
@@ -99,17 +102,21 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
         )
 
         let dit = DramaBoxLTXModel()
-        let ditState = try DramaBoxWeights.loadSafetensors(
-            from: audioDir,
-            files: [dramaBoxDiTWeightFile]
-        )
-        try loadDramaBoxDiTWeights(dit, state: ditState)
+        try loadDramaBoxDiTWeights(dit, state: components)
 
         let vae = DramaBoxAudioVAE()
-        try loadDramaBoxAudioVAEWeights(vae, state: components)
+        try loadDramaBoxAudioVAEWeights(
+            vae,
+            state: components,
+            transposeConvWeights: checkpoint.convWeightsNeedTranspose
+        )
 
         let vocoder = DramaBoxVocoderWithBWE()
-        try loadDramaBoxVocoderWeights(vocoder, state: components)
+        try loadDramaBoxVocoderWeights(
+            vocoder,
+            state: components,
+            transposeConvWeights: checkpoint.convWeightsNeedTranspose
+        )
 
         eval(dit)
         eval(vae)
@@ -202,28 +209,35 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
         let mel = audioVAE.decode(latent4d)
         let waveform = vocoder(mel)
         eval(waveform)
-        let stereo = waveform[0].asType(.float32)
+        // (frames, 2), the stereo layout Stable Audio 3 also returns.
+        let stereo = waveform[0].asType(.float32).transposed(1, 0)
         guard MLX.all(MLX.isFinite(stereo)).item(Bool.self) else {
             throw DramaBoxError.generationFailed(
                 "DramaBox produced non-finite samples (NaN/Inf). Prompt encoding or the vocoder path exploded."
             )
         }
         return DramaBoxResult(
-            waveform: stereo,
+            waveform: stereo.materialized(),
             sampleRate: sampleRate,
             durationSeconds: config.durationSeconds,
             settings: config
         )
     }
 
+    private static func resolvedHFToken(_ hfToken: String?) -> String? {
+        hfToken
+            ?? ProcessInfo.processInfo.environment["HF_TOKEN"]
+            ?? Bundle.main.object(forInfoDictionaryKey: "HF_TOKEN") as? String
+    }
+
     public func generate(
         text: String,
         voice: String?,
-        refAudio: MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
-    ) async throws -> MLXArray {
+    ) async throws -> MaterializedArray {
         _ = voice
         _ = refText
         _ = language
@@ -239,7 +253,7 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
     public func generateStream(
         text: String,
         voice: String?,
-        refAudio: MLXArray?,
+        refAudio: MaterializedArray?,
         refText: String?,
         language: String?,
         generationParameters: GenerateParameters
@@ -265,4 +279,8 @@ public final class DramaBoxModel: SpeechGenerationModel, @unchecked Sendable {
         continuation.onTermination = { @Sendable _ in task.cancel() }
         return stream
     }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
