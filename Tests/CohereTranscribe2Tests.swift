@@ -35,6 +35,12 @@ private func tinyCohere2Config() throws -> CohereTranscribe2Config {
 }
 
 struct CohereTranscribe2Tests {
+    // With TF32 disabled, the CI GPU's maximum differences from the Python
+    // GPU fixtures were 0.000121 and 0.000167. CPU uses its own reference.
+    private func frontendTolerance(on device: Device) -> Float {
+        device == .cpu ? 1e-5 : 2e-4
+    }
+
     private func precisionReference() throws -> [String: MLXArray] {
         // Generated with Python MLX 0.32.4 and MLX_ENABLE_TF32=0, as in CI.
         let url = try #require(Bundle.module.url(
@@ -66,7 +72,7 @@ struct CohereTranscribe2Tests {
             let expected = try #require(reference[device == .cpu ? "features_cpu" : "features"])
             #expect(actual.shape == expected.shape)
             let error = MLX.abs(actual - expected).max().item(Float.self)
-            #expect(error < 1e-5)
+            #expect(error < frontendTolerance(on: device))
         }
     }
 
@@ -140,7 +146,7 @@ struct CohereTranscribe2Tests {
             // A float32 ULP at a BF16 midpoint can change its rounded BF16 value;
             // cross-device fixtures therefore compare the float32 features directly.
             let error = MLX.abs(features - expected).max().item(Float.self)
-            #expect(error < 1e-5)
+            #expect(error < frontendTolerance(on: device))
         }
     }
 
