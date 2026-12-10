@@ -178,6 +178,7 @@ let package = Package(
             path: "Sources/MLXAudioSTT",
             exclude: [
                 "Models/CohereTranscribe/README.md",
+                "Models/CohereTranscribe2/README.md",
                 "Models/FireRedASR2/README.md",
                 "Models/FunASRNano/README.md",
                 "Models/GLMASR/README.md",
