@@ -22,16 +22,16 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
     var tokenizer: Tokenizers.Tokenizer?
     var captionTokenizer: Tokenizers.Tokenizer?
 
-    private struct ReferenceEncoding {
-        let digest: SHA256.Digest
-        let shape: [Int]
-        let dtype: DType
-        let latent: MaterializedArray
-        let mask: MaterializedArray
+    fileprivate final class ReferenceOwner: Sendable {}
+
+    /// Reference audio encoded by one Irodori model instance.
+    public struct PreparedReference: Sendable {
+        fileprivate let owner: ReferenceOwner
+        fileprivate let latent: MaterializedArray
+        fileprivate let mask: MaterializedArray
     }
 
-    private let referenceEncodingLock = NSLock()
-    private var referenceEncoding: ReferenceEncoding?
+    private let referenceOwner = ReferenceOwner()
 
     /// Wall-clock phase timings of the most recent generation.
     public private(set) var lastTimings: IrodoriTTSTimings?
@@ -135,11 +135,21 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
     // MARK: - Reference-audio encoding (optional voice clone)
 
-    func encodeRefAudio(_ audioIn: MLXArray) throws -> (latent: MLXArray, mask: MLXArray) {
+    /// Encode audio at the model's sample rate once for use across generations.
+    /// Accepts a mono waveform or a channels-first array, which is downmixed.
+    public func prepareReference(_ audio: MaterializedArray) throws -> PreparedReference {
         guard let dacvae else { throw IrodoriTTSError.generation("DACVAE not loaded") }
-        var audio = audioIn
-        if audio.ndim == 1 { audio = audio.expandedDimensions(axis: 0) }
-        else if audio.ndim == 2 && audio.shape[0] > 1 { audio = mean(audio, axis: 0, keepDims: true) }
+        guard (audio.ndim == 1 || audio.ndim == 2), audio.size > 0 else {
+            throw AudioGenerationError.invalidInput("Expected a nonempty reference waveform shaped [samples] or [channels, samples]")
+        }
+        let mono: MLXArray
+        if audio.ndim == 1 {
+            mono = audio.expandedDimensions(axis: 0)
+        } else if audio.shape[0] > 1 {
+            mono = mean(audio, axis: 0, keepDims: true)
+        } else {
+            mono = audio
+        }
 
         var maxSteps = config.maxSpeakerLatentLength
         if let refMaxSeconds = config.refMaxSeconds, refMaxSeconds > 0 {
@@ -147,34 +157,18 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
             maxSteps = min(maxSteps, max(1, steps))
         }
         let maxSamples = maxSteps * config.audioDownsampleFactor
-        if audio.shape[1] > maxSamples { audio = audio[0..., 0..<maxSamples] }
-
-        // Hash the actual DACVAE input so separately loaded copies of the same
-        // audio share the entry, while downmixing and trimming stay consistent.
-        let pcm = audio.asData(access: .noCopyIfContiguous)
-        let digest = withExtendedLifetime(audio) { SHA256.hash(data: pcm.data) }
-
-        return referenceEncodingLock.withLock {
-            if let cached = referenceEncoding,
-                cached.digest == digest, cached.shape == pcm.shape, cached.dtype == pcm.dType
-            {
-                return (cached.latent, cached.mask)
-            }
-
-            let latentCF = dacvae.encode(audio.expandedDimensions(axis: 2))
-            var latent = latentCF.transposed(0, 2, 1)  // (B, T, C)
-            let maxFrames = pcm.shape[1] / config.audioDownsampleFactor
-            let actualFrames = min(maxFrames, latent.shape[1])
-            let patchSize = max(1, config.dit.speakerPatchSize)
-            let frames = (actualFrames / patchSize) * patchSize
-            latent = latent[0..., 0..<frames]
-            let encoded = ReferenceEncoding(
-                digest: digest, shape: pcm.shape, dtype: pcm.dType,
-                latent: latent.materialized(),
-                mask: MLXArray.ones([1, frames], dtype: .bool).materialized())
-            referenceEncoding = encoded
-            return (encoded.latent, encoded.mask)
+        let waveform = mono.shape[1] > maxSamples ? mono[0..., 0..<maxSamples] : mono
+        let completeFrames = waveform.shape[1] / config.audioDownsampleFactor
+        let patchSize = max(1, config.dit.speakerPatchSize)
+        guard completeFrames >= patchSize else {
+            throw AudioGenerationError.invalidInput("Reference audio is too short for one speaker patch")
         }
+
+        let latent = dacvae.encode(waveform.expandedDimensions(axis: 2)).transposed(0, 2, 1)
+        let frames = (min(completeFrames, latent.shape[1]) / patchSize) * patchSize
+        return PreparedReference(
+            owner: referenceOwner, latent: latent[0..., 0..<frames].materialized(),
+            mask: MLXArray.ones([1, frames], dtype: .bool).materialized())
     }
 
     /// Placeholder reference latent used when no reference audio is given (masked out).
@@ -232,10 +226,10 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
     // MARK: - Generate (latent → waveform)
 
-    func generateWaveform(
+    private func generateWaveform(
         text: String,
         caption: String?,
-        refAudio: MaterializedArray?,
+        reference: PreparedReference?,
         rngSeed: Int,
         secondsOverride: Float?
     ) throws -> MLXArray {
@@ -263,13 +257,8 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
             captionMask = c.mask
         }
 
-        var refLatent: MLXArray?
-        var refMask: MLXArray?
-        if let refAudio {
-            let r = try encodeRefAudio(refAudio)
-            refLatent = r.latent
-            refMask = r.mask
-        }
+        var refLatent: MLXArray? = reference?.latent
+        var refMask: MLXArray? = reference?.mask
         // Zero speaker context when needed (matches Python defaults)
         if config.dit.useSpeakerConditionResolved || !config.dit.useCaptionCondition {
             if refLatent == nil { refLatent = zeroReferenceLatent() }
@@ -452,10 +441,36 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
     }
 }
 
-// MARK: - SpeechGenerationModel conformance
+// MARK: - Speech generation
 
-extension IrodoriTTSModel: SpeechGenerationModel {
+extension IrodoriTTSModel {
+    /// Generate speech using an optional VoiceDesign caption and prepared reference.
     public func generate(
+        text: String,
+        voice: String? = nil,
+        reference: PreparedReference? = nil
+    ) async throws -> MaterializedArray {
+        if let reference, reference.owner !== referenceOwner {
+            throw AudioGenerationError.invalidInput("The prepared reference belongs to another Irodori model instance")
+        }
+        return try generateWaveform(
+            text: text, caption: voice, reference: reference,
+            rngSeed: 0, secondsOverride: nil).materialized()
+    }
+}
+
+/// Exposes text and VoiceDesign inference to the generic TTS loader.
+final class IrodoriSpeechGenerationAdapter: SpeechGenerationModel, Sendable {
+    let model: IrodoriTTSModel
+
+    init(_ model: IrodoriTTSModel) {
+        self.model = model
+    }
+
+    var sampleRate: Int { model.sampleRate }
+    var defaultGenerationParameters: GenerateParameters { model.defaultGenerationParameters }
+
+    func generate(
         text: String,
         voice: String?,
         refAudio: MaterializedArray?,
@@ -463,15 +478,14 @@ extension IrodoriTTSModel: SpeechGenerationModel {
         language: String?,
         generationParameters: GenerateParameters
     ) async throws -> MaterializedArray {
-        _ = refText
-        _ = language
-        // `voice` carries the VoiceDesign caption.
-        return (try generateWaveform(
-            text: text, caption: voice, refAudio: refAudio,
-            rngSeed: 0, secondsOverride: nil)).materialized()
+        guard refAudio == nil else {
+            throw AudioGenerationError.invalidInput(
+                "Load IrodoriTTSModel directly and call prepareReference(_:) to use reference audio")
+        }
+        return try await model.generate(text: text, voice: voice)
     }
 
-    public func generateStream(
+    func generateStream(
         text: String,
         voice: String?,
         refAudio: MaterializedArray?,
@@ -480,15 +494,12 @@ extension IrodoriTTSModel: SpeechGenerationModel {
         generationParameters: GenerateParameters
     ) -> AsyncThrowingStream<AudioGeneration, Error> {
         let (stream, continuation) = AsyncThrowingStream<AudioGeneration, Error>.makeStream()
-        let task = Task { @Sendable [weak self] in
-            guard let self else {
-                continuation.finish(throwing: AudioGenerationError.modelNotInitialized("Model deallocated"))
-                return
-            }
+        let task = Task {
             do {
                 let started = CFAbsoluteTimeGetCurrent()
-                let waveform = try self.generateWaveform(
-                    text: text, caption: voice, refAudio: refAudio, rngSeed: 0, secondsOverride: nil)
+                let waveform = try await generate(
+                    text: text, voice: voice, refAudio: refAudio, refText: refText,
+                    language: language, generationParameters: generationParameters)
                 let elapsed = max(CFAbsoluteTimeGetCurrent() - started, 1e-6)
                 let info = AudioGenerationInfo(
                     promptTokenCount: 0,
