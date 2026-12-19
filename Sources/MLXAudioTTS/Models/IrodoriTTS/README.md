@@ -38,29 +38,34 @@ import Foundation
 import MLXAudioCore
 import MLXAudioTTS
 
-let model = try await IrodoriTTSModel.fromPretrained(
-    "mlx-community/Irodori-TTS-v4.1-Small-MF-8bit")
-
-let designed = try await model.generate(
-    text: "こんにちは。今日はいい天気ですね。",
-    voice: "落ち着いた自然な女性の声")
+let repo = "mlx-community/Irodori-TTS-v4.1-Small-MF-8bit"
+let model = try await IrodoriTTSModel.fromPretrained(repo)
 
 let (_, referenceAudio) = try loadAudioArray(
     from: URL(fileURLWithPath: "reference.wav"), sampleRate: model.sampleRate)
-let reference = try model.prepareReference(referenceAudio)
 
+// Use the same generate and generateStream interfaces as other TTS models.
+let speech = try await model.generate(
+    text: "こんにちは。今日はいい天気ですね。",
+    voice: "", refAudio: referenceAudio, refText: nil, language: nil,
+    generationParameters: model.defaultGenerationParameters)
+
+// Prepare the reference once when synthesizing multiple sentences.
+let conditioning = try model.prepareReferenceConditioning(refAudio: referenceAudio)
 for sentence in ["おはようございます。", "今日はいい天気ですね。"] {
-    let speech = try await model.generate(text: sentence, voice: "", reference: reference)
+    let speech = try await model.generate(
+        text: sentence, voice: "", conditioning: conditioning,
+        generationParameters: model.defaultGenerationParameters)
     // Save or play speech.
 }
 ```
 
-If `voice` is `nil`, the model uses its default VoiceDesign caption. Pass an
-empty string to use speaker conditioning without a caption. A prepared reference
-belongs to the model instance that created it. On v4, encoding is capped at the
-checkpoint's `ref_max_seconds` (120 seconds). Use the concrete Swift model API for
-reference-conditioned generation. The generic TTS loader and CLI support text
-and VoiceDesign for Irodori.
+`TTS.loadModel(modelRepo:)` also supports raw reference audio through
+`SpeechGenerationModel`. The CLI accepts it with `--ref_audio`. Use the concrete
+`IrodoriTTSModel` for prepared conditioning with `generate` or `generateStream`. Both methods
+require the model instance that prepared the conditioning. If `voice` is `nil`, the model
+uses its default VoiceDesign caption. An empty string masks the caption. On v4,
+reference audio is capped at the checkpoint's `ref_max_seconds` (120 seconds).
 
 ## Notes
 

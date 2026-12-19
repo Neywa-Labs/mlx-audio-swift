@@ -7,6 +7,15 @@ import MLXAudioCodecs
 import MLXNN
 import Tokenizers
 
+fileprivate final class IrodoriReferenceOwner: Sendable {}
+
+/// Reference audio encoded by an Irodori model instance for reuse across generations.
+public struct IrodoriTTSReferenceConditioning: Sendable {
+    fileprivate let owner: IrodoriReferenceOwner
+    fileprivate let latent: MaterializedArray
+    fileprivate let mask: MaterializedArray
+}
+
 /// Irodori-TTS — Japanese flow-matching TTS (Echo-TTS family). Rectified-Flow
 /// DiT over Semantic-DACVAE-Japanese-32dim latents (48 kHz), with v3 automatic
 /// duration prediction and VoiceDesign (caption) conditioning.
@@ -22,16 +31,7 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
     var tokenizer: Tokenizers.Tokenizer?
     var captionTokenizer: Tokenizers.Tokenizer?
 
-    fileprivate final class ReferenceOwner: Sendable {}
-
-    /// Reference audio encoded by one Irodori model instance.
-    public struct PreparedReference: Sendable {
-        fileprivate let owner: ReferenceOwner
-        fileprivate let latent: MaterializedArray
-        fileprivate let mask: MaterializedArray
-    }
-
-    private let referenceOwner = ReferenceOwner()
+    private let referenceOwner = IrodoriReferenceOwner()
 
     /// Wall-clock phase timings of the most recent generation.
     public private(set) var lastTimings: IrodoriTTSTimings?
@@ -137,7 +137,9 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
     /// Encode audio at the model's sample rate once for use across generations.
     /// Accepts a mono waveform or a channels-first array, which is downmixed.
-    public func prepareReference(_ audio: MaterializedArray) throws -> PreparedReference {
+    public func prepareReferenceConditioning(
+        refAudio audio: MaterializedArray
+    ) throws -> IrodoriTTSReferenceConditioning {
         guard let dacvae else { throw IrodoriTTSError.generation("DACVAE not loaded") }
         guard (audio.ndim == 1 || audio.ndim == 2), audio.size > 0 else {
             throw AudioGenerationError.invalidInput("Expected a nonempty reference waveform shaped [samples] or [channels, samples]")
@@ -166,7 +168,7 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
         let latent = dacvae.encode(waveform.expandedDimensions(axis: 2)).transposed(0, 2, 1)
         let frames = (min(completeFrames, latent.shape[1]) / patchSize) * patchSize
-        return PreparedReference(
+        return IrodoriTTSReferenceConditioning(
             owner: referenceOwner, latent: latent[0..., 0..<frames].materialized(),
             mask: MLXArray.ones([1, frames], dtype: .bool).materialized())
     }
@@ -229,10 +231,13 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
     private func generateWaveform(
         text: String,
         caption: String?,
-        reference: PreparedReference?,
+        conditioning: IrodoriTTSReferenceConditioning?,
         rngSeed: Int,
         secondsOverride: Float?
     ) throws -> MLXArray {
+        if let conditioning, conditioning.owner !== referenceOwner {
+            throw AudioGenerationError.invalidInput("The reference conditioning belongs to another Irodori model instance")
+        }
         guard let dacvae else {
             throw AudioGenerationError.modelNotInitialized("Irodori-TTS requires DACVAE to be loaded")
         }
@@ -257,8 +262,8 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
             captionMask = c.mask
         }
 
-        var refLatent: MLXArray? = reference?.latent
-        var refMask: MLXArray? = reference?.mask
+        var refLatent: MLXArray? = conditioning?.latent
+        var refMask: MLXArray? = conditioning?.mask
         // Zero speaker context when needed (matches Python defaults)
         if config.dit.useSpeakerConditionResolved || !config.dit.useCaptionCondition {
             if refLatent == nil { refLatent = zeroReferenceLatent() }
@@ -443,63 +448,73 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
 // MARK: - Speech generation
 
-extension IrodoriTTSModel {
-    /// Generate speech using an optional VoiceDesign caption and prepared reference.
+extension IrodoriTTSModel: SpeechGenerationModel {
     public func generate(
         text: String,
-        voice: String? = nil,
-        reference: PreparedReference? = nil
+        voice: String?,
+        refAudio: MaterializedArray?,
+        refText _: String?,
+        language _: String?,
+        generationParameters _: GenerateParameters
     ) async throws -> MaterializedArray {
-        if let reference, reference.owner !== referenceOwner {
-            throw AudioGenerationError.invalidInput("The prepared reference belongs to another Irodori model instance")
-        }
+        let conditioning = try refAudio.map { try prepareReferenceConditioning(refAudio: $0) }
         return try generateWaveform(
-            text: text, caption: voice, reference: reference,
+            text: text, caption: voice, conditioning: conditioning,
             rngSeed: 0, secondsOverride: nil).materialized()
     }
-}
 
-/// Exposes text and VoiceDesign inference to the generic TTS loader.
-final class IrodoriSpeechGenerationAdapter: SpeechGenerationModel, Sendable {
-    let model: IrodoriTTSModel
-
-    init(_ model: IrodoriTTSModel) {
-        self.model = model
-    }
-
-    var sampleRate: Int { model.sampleRate }
-    var defaultGenerationParameters: GenerateParameters { model.defaultGenerationParameters }
-
-    func generate(
+    /// Generate speech with reference conditioning prepared by this model.
+    public func generate(
         text: String,
         voice: String?,
-        refAudio: MaterializedArray?,
-        refText: String?,
-        language: String?,
-        generationParameters: GenerateParameters
+        conditioning: IrodoriTTSReferenceConditioning,
+        generationParameters _: GenerateParameters
     ) async throws -> MaterializedArray {
-        guard refAudio == nil else {
-            throw AudioGenerationError.invalidInput(
-                "Load IrodoriTTSModel directly and call prepareReference(_:) to use reference audio")
-        }
-        return try await model.generate(text: text, voice: voice)
+        try generateWaveform(
+            text: text, caption: voice, conditioning: conditioning,
+            rngSeed: 0, secondsOverride: nil).materialized()
     }
 
-    func generateStream(
+    public func generateStream(
         text: String,
         voice: String?,
         refAudio: MaterializedArray?,
-        refText: String?,
-        language: String?,
-        generationParameters: GenerateParameters
+        refText _: String?,
+        language _: String?,
+        generationParameters _: GenerateParameters
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
+        makeGenerationStream(text: text, voice: voice) { model in
+            try refAudio.map { try model.prepareReferenceConditioning(refAudio: $0) }
+        }
+    }
+
+    /// Yield generation metrics and the completed waveform using prepared conditioning.
+    public func generateStream(
+        text: String,
+        voice: String?,
+        conditioning: IrodoriTTSReferenceConditioning,
+        generationParameters _: GenerateParameters
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
+        makeGenerationStream(text: text, voice: voice) { _ in conditioning }
+    }
+
+    private func makeGenerationStream(
+        text: String,
+        voice: String?,
+        prepareConditioning: @Sendable @escaping (IrodoriTTSModel) throws -> IrodoriTTSReferenceConditioning?
     ) -> AsyncThrowingStream<AudioGeneration, Error> {
         let (stream, continuation) = AsyncThrowingStream<AudioGeneration, Error>.makeStream()
-        let task = Task {
+        let task = Task { @Sendable [weak self] in
+            guard let self else {
+                continuation.finish(throwing: AudioGenerationError.modelNotInitialized("Model deallocated"))
+                return
+            }
             do {
                 let started = CFAbsoluteTimeGetCurrent()
-                let waveform = try await generate(
-                    text: text, voice: voice, refAudio: refAudio, refText: refText,
-                    language: language, generationParameters: generationParameters)
+                let conditioning = try prepareConditioning(self)
+                let waveform = try generateWaveform(
+                    text: text, caption: voice, conditioning: conditioning,
+                    rngSeed: 0, secondsOverride: nil)
                 let elapsed = max(CFAbsoluteTimeGetCurrent() - started, 1e-6)
                 let info = AudioGenerationInfo(
                     promptTokenCount: 0,

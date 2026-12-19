@@ -238,10 +238,8 @@ public enum TTS {
             return try await load(
                 source,
                 modelType: resolvedType,
-                pretrained: { try await IrodoriSpeechGenerationAdapter(.fromPretrained($0, cache: $1)) },
-                local: { modelDir, _ in
-                    try await IrodoriSpeechGenerationAdapter(.fromModelDirectory(modelDir))
-                }
+                pretrained: { try await IrodoriTTSModel.fromPretrained($0, cache: $1) },
+                local: { modelDir, _ in try await IrodoriTTSModel.fromModelDirectory(modelDir) }
             )
         case "kitten_tts", "kitten":
             let processor = textProcessor ?? MisakiTextProcessor(cache: source.cache)
