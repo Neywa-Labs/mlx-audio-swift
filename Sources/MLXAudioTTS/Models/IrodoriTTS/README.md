@@ -38,23 +38,34 @@ import Foundation
 import MLXAudioCore
 import MLXAudioTTS
 
-let model = try await TTS.loadModel(modelRepo: "mlx-community/Irodori-TTS-v4.1-Small-MF-8bit")
+let repo = "mlx-community/Irodori-TTS-v4.1-Small-MF-8bit"
+let model = try await IrodoriTTSModel.fromPretrained(repo)
 
-// `voice` is a Japanese VoiceDesign caption describing the speaker; no reference audio needed.
-let audio = try await model.generate(
+let (_, referenceAudio) = try loadAudioArray(
+    from: URL(fileURLWithPath: "reference.wav"), sampleRate: model.sampleRate)
+
+// Use the same generate and generateStream interfaces as other TTS models.
+let speech = try await model.generate(
     text: "こんにちは。今日はいい天気ですね。",
-    voice: "落ち着いた自然な女性の声",
-    refAudio: nil,
-    refText: nil,
-    language: nil
-)
+    voice: "", refAudio: referenceAudio, refText: nil, language: nil,
+    generationParameters: model.defaultGenerationParameters)
+
+// Prepare the reference once when synthesizing multiple sentences.
+let conditioning = try model.prepareReferenceConditioning(refAudio: referenceAudio)
+for sentence in ["おはようございます。", "今日はいい天気ですね。"] {
+    let speech = try await model.generate(
+        text: sentence, voice: "", conditioning: conditioning,
+        generationParameters: model.defaultGenerationParameters)
+    // Save or play speech.
+}
 ```
 
-The same call works for every version above (`IrodoriTTSModel.fromPretrained(_:)`
-loads them too). If `voice` is `nil`, a neutral default caption is used; an empty
-caption is masked out. The model is Japanese-only, so no `language` argument is
-needed. `refAudio` (mono, 48 kHz) adds speaker conditioning; v4 caps it at the
-checkpoint's `ref_max_seconds` (120 s).
+`TTS.loadModel(modelRepo:)` also supports raw reference audio through
+`SpeechGenerationModel`. The CLI accepts it with `--ref_audio`. Use the concrete
+`IrodoriTTSModel` for prepared conditioning with `generate` or `generateStream`. Both methods
+require the model instance that prepared the conditioning. If `voice` is `nil`, the model
+uses its default VoiceDesign caption. An empty string masks the caption. On v4,
+reference audio is capped at the checkpoint's `ref_max_seconds` (120 seconds).
 
 ## Notes
 

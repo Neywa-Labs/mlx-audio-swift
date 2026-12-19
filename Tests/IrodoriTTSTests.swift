@@ -1,7 +1,11 @@
 import Foundation
+import Hub
 import MLX
+import MLXAudioCodecs
+import MLXAudioCore
 import MLXNN
 import Testing
+import Tokenizers
 
 @testable import MLXAudioTTS
 
@@ -70,6 +74,37 @@ private func expectClose(_ got: MLXArray, _ want: [Float], atol: Float = 1e-4) {
     #expect(values.count == want.count)
     let maxDiff = zip(values, want).map { abs($0 - $1) }.max() ?? .infinity
     #expect(maxDiff <= atol, "max |Δ| = \(maxDiff)")
+}
+
+private func tinyIrodoriWithCodec() throws -> IrodoriTTSModel {
+    var config = IrodoriTTSConfig()
+    config.dit = try tinyMeanFlowDiTConfig()
+    config.maxTextLength = 8
+    config.maxCaptionLength = 8
+    config.audioDownsampleFactor = 2
+    config.sampler.numSteps = 2
+    config.sampler.sequenceLength = 24
+    let model = try IrodoriTTSModel(config: config)
+    let codec = DACVAE(config: .init(
+        encoderDim: 4, encoderRates: [2], latentDim: 8,
+        decoderDim: 12, decoderRates: [2], codebookDim: config.dit.latentDim))
+    model.dacvae = codec
+    irodoriTestFill(model.model)
+    irodoriTestFill(codec)
+
+    let tokenizerConfig: Config = [
+        "tokenizer_class": "TokenizersBackend", "unk_token": "<unk>", "bos_token": "<s>",
+    ]
+    let tokenizerData: Config = [
+        "model": [
+            "type": "BPE", "vocab": ["<unk>": 0, "<s>": 1, "あ": 2],
+            "merges": [], "unk_token": "<unk>",
+        ], "added_tokens": [],
+    ]
+    let tokenizer = try AutoTokenizer.from(tokenizerConfig: tokenizerConfig, tokenizerData: tokenizerData)
+    model.tokenizer = tokenizer
+    model.captionTokenizer = tokenizer
+    return model
 }
 
 @Suite("Irodori-TTS v4", .serialized)
@@ -267,6 +302,78 @@ struct IrodoriTTSV4Tests {
         // speaker_patch_size 4: a shorter placeholder would patch to an empty sequence.
         #expect(enc.speakerState?.shape == [1, 1, 16])
         #expect(enc.speakerMask?.shape == [1, 1])
+    }
+
+    @Test func preparedReferenceMatchesRawAudioAndSkipsReferenceEncoding() async throws {
+        let model = try tinyIrodoriWithCodec()
+        let audio = (sin(MLXArray(0..<32).asType(.float32)) * 0.1).materialized()
+        let conditioning = try model.prepareReferenceConditioning(refAudio: audio)
+        let parameters = model.defaultGenerationParameters
+        let raw = try await model.generate(
+            text: "あ", voice: "", refAudio: audio, refText: nil, language: nil,
+            generationParameters: parameters)
+        let rawTimings = try #require(model.lastTimings)
+        #expect(rawTimings.referenceEncode > 0)
+        #expect(rawTimings.encode >= rawTimings.referenceEncode)
+        let samples = raw.asArray(Float.self)
+        #expect(!samples.isEmpty)
+        #expect(samples.allSatisfy { $0.isFinite })
+
+        let prepared = try await model.generate(
+            text: "あ", voice: "", conditioning: conditioning, generationParameters: parameters)
+        expectClose(prepared, samples)
+        #expect(model.lastTimings?.referenceEncode == 0)
+
+        for usePrepared in [false, true] {
+            let stream = usePrepared
+                ? model.generateStream(text: "あ", voice: "", conditioning: conditioning, generationParameters: parameters)
+                : model.generateStream(text: "あ", voice: "", refAudio: audio, refText: nil, language: nil,
+                                       generationParameters: parameters)
+            var audioEvents = 0
+            for try await event in stream {
+                if case .audio(let waveform) = event {
+                    expectClose(waveform, samples)
+                    audioEvents += 1
+                }
+            }
+            #expect(audioEvents == 1)
+            let timings = try #require(model.lastTimings)
+            #expect(timings.encode >= timings.referenceEncode)
+            if usePrepared {
+                #expect(timings.referenceEncode == 0)
+            } else {
+                #expect(timings.referenceEncode > 0)
+            }
+        }
+    }
+
+    @Test func referenceConditioningRejectsInvalidAudioAndForeignModel() async throws {
+        let model = try tinyIrodoriWithCodec()
+        let parameters = model.defaultGenerationParameters
+        for (samples, expectedReason) in [
+            (0, "Expected a nonempty reference waveform"),
+            (7, "too short for one speaker patch"),
+        ] {
+            let audio = MLXArray.zeros([samples]).materialized()
+            do {
+                _ = try await model.generate(
+                    text: "あ", voice: "", refAudio: audio, refText: nil, language: nil,
+                    generationParameters: parameters)
+                Issue.record("Expected invalid reference audio to be rejected")
+            } catch AudioGenerationError.invalidInput(let message) {
+                #expect(message.contains(expectedReason))
+            }
+        }
+        let conditioning = try model.prepareReferenceConditioning(
+            refAudio: MLXArray.zeros([8]).materialized())
+        let otherModel = try tinyIrodoriWithCodec()
+        do {
+            _ = try await otherModel.generate(
+                text: "あ", voice: "", conditioning: conditioning, generationParameters: parameters)
+            Issue.record("Expected foreign reference conditioning to be rejected")
+        } catch AudioGenerationError.invalidInput(let message) {
+            #expect(message.contains("another Irodori model instance"))
+        }
     }
 
     @Test func upstreamNormalizerMatchesPython() {
