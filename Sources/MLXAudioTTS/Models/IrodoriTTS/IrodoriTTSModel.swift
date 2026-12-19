@@ -18,9 +18,20 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
 
     @ModuleInfo(key: "model") var model: IrodoriDiT
 
-    var dacvae: DACVAE?
+    private var dacvae: DACVAE?
     var tokenizer: Tokenizers.Tokenizer?
     var captionTokenizer: Tokenizers.Tokenizer?
+
+    private struct ReferenceEncoding {
+        let digest: SHA256.Digest
+        let shape: [Int]
+        let dtype: DType
+        let latent: MaterializedArray
+        let mask: MaterializedArray
+    }
+
+    private let referenceEncodingLock = NSLock()
+    private var referenceEncoding: ReferenceEncoding?
 
     /// Wall-clock phase timings of the most recent generation.
     public private(set) var lastTimings: IrodoriTTSTimings?
@@ -138,23 +149,32 @@ public final class IrodoriTTSModel: Module, @unchecked Sendable {
         let maxSamples = maxSteps * config.audioDownsampleFactor
         if audio.shape[1] > maxSamples { audio = audio[0..., 0..<maxSamples] }
 
-        // DACVAE.encode expects (B, L, 1) → returns (B, 128, T) channels-first
-        let latentCF = dacvae.encode(audio.expandedDimensions(axis: 2))
-        var latent = latentCF.transposed(0, 2, 1)  // (B, T, C)
+        // Hash the actual DACVAE input so separately loaded copies of the same
+        // audio share the entry, while downmixing and trimming stay consistent.
+        let pcm = audio.asData(access: .noCopyIfContiguous)
+        let digest = withExtendedLifetime(audio) { SHA256.hash(data: pcm.data) }
 
-        var actualT = audio.shape[1] / config.audioDownsampleFactor
-        actualT = min(actualT, latent.shape[1])
-        latent = latent[0..., 0..<actualT]
-        var maskLen = actualT
+        return referenceEncodingLock.withLock {
+            if let cached = referenceEncoding,
+                cached.digest == digest, cached.shape == pcm.shape, cached.dtype == pcm.dType
+            {
+                return (cached.latent, cached.mask)
+            }
 
-        let p = config.dit.speakerPatchSize
-        if p > 1 && actualT % p != 0 {
-            let trim = (actualT / p) * p
-            latent = latent[0..., 0..<trim]
-            maskLen = trim
+            let latentCF = dacvae.encode(audio.expandedDimensions(axis: 2))
+            var latent = latentCF.transposed(0, 2, 1)  // (B, T, C)
+            let maxFrames = pcm.shape[1] / config.audioDownsampleFactor
+            let actualFrames = min(maxFrames, latent.shape[1])
+            let patchSize = max(1, config.dit.speakerPatchSize)
+            let frames = (actualFrames / patchSize) * patchSize
+            latent = latent[0..., 0..<frames]
+            let encoded = ReferenceEncoding(
+                digest: digest, shape: pcm.shape, dtype: pcm.dType,
+                latent: latent.materialized(),
+                mask: MLXArray.ones([1, frames], dtype: .bool).materialized())
+            referenceEncoding = encoded
+            return (encoded.latent, encoded.mask)
         }
-        let mask = MLXArray.ones([1, maskLen], dtype: .bool)
-        return (latent, mask)
     }
 
     /// Placeholder reference latent used when no reference audio is given (masked out).
