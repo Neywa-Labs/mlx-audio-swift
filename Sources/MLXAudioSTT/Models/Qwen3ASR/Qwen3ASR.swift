@@ -29,6 +29,10 @@ private func featureLengthAfterConvStem(_ inputLength: Int) -> Int {
 }
 
 extension Qwen3ASRModel: STTGenerationModel {
+    /// Default maximum chunk duration in seconds (~780 audio tokens at 13 tokens/s),
+    /// keeping each chunk's unquantized decoder KV cache bounded on long recordings.
+    public static let defaultChunkDuration: Float = 60.0
+
     public var defaultGenerationParameters: STTGenerateParameters {
         STTGenerateParameters(
             maxTokens: 8192,
@@ -37,7 +41,7 @@ extension Qwen3ASRModel: STTGenerationModel {
             topK: 0,
             verbose: false,
             language: nil,
-            chunkDuration: 1200.0,
+            chunkDuration: Self.defaultChunkDuration,
             minChunkDuration: 1.0
         )
     }
@@ -1350,7 +1354,8 @@ public class Qwen3ASRModel: Module {
 
     // MARK: - Generation
 
-    /// Generate transcription from audio, automatically chunking long audio at low-energy boundaries.
+    /// Generate transcription from audio, automatically chunking long audio at low-energy boundaries
+    /// (`chunkDuration` defaults to 60 s so each chunk's decoder KV cache stays bounded).
     /// `maxTokens` caps each chunk's decode, not the whole file, so long audio is never cut short.
     public func generate(
         audio: MLXArray,
@@ -1358,7 +1363,7 @@ public class Qwen3ASRModel: Module {
         temperature: Float = 0.0,
         context: String = "",
         language: String? = nil,
-        chunkDuration: Float = 1200.0,
+        chunkDuration: Float = Qwen3ASRModel.defaultChunkDuration,
         minChunkDuration: Float = 1.0,
         repetitionPenalty: Float = 1.0,
         repetitionContextSize: Int = 32
@@ -1430,7 +1435,8 @@ public class Qwen3ASRModel: Module {
         )
     }
 
-    /// Generate transcription with streaming output, automatically chunking long audio.
+    /// Generate transcription with streaming output, automatically chunking long audio
+    /// (`chunkDuration` defaults to 60 s, matching `generate`).
     /// `maxTokens` caps each chunk's decode, as in `generate`.
     public func generateStream(
         audio: MLXArray,
@@ -1438,7 +1444,7 @@ public class Qwen3ASRModel: Module {
         temperature: Float = 0.0,
         context: String = "",
         language: String? = nil,
-        chunkDuration: Float = 1200.0,
+        chunkDuration: Float = Qwen3ASRModel.defaultChunkDuration,
         minChunkDuration: Float = 1.0,
         repetitionPenalty: Float = 1.0,
         repetitionContextSize: Int = 32
