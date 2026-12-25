@@ -219,16 +219,24 @@ public final class CohereTranscribe2Model: Module, STTGenerationModel {
         let memoryMask = mask[0..., .newAxis, .newAxis, 0...]
         let cache: [KVCache] = model.decoder.layers.map { _ in KVCacheSimple() }
         let crossCache = model.decoder.layers.map { _ in CohereTranscribe2CrossCache() }
-        var ids = MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0)
-        for _ in 0 ..< budget {
-            try Task.checkCancellation()
+        func step(_ ids: MLXArray) -> MLXArray {
             let hidden = model.decoder(ids, memory: memory, memoryMask: memoryMask, cache: cache, crossCache: crossCache)
-            let logits = decoderLogits(hidden)
-            let next = sampler.sample(logits: logits.asType(.float32))
-            let token = next.item(Int.self)
+            return sampler.sample(logits: decoderLogits(hidden).asType(.float32))
+        }
+        // Queue step n + 1 from token n while token n is still on the GPU, then read token n back
+        // to check for the end token, so the GPU doesn't wait while the CPU builds each step.
+        var next = step(MLXArray(prompt.map(Int32.init)).expandedDimensions(axis: 0))
+        asyncEval(next)
+        for index in 0 ..< budget {
+            try Task.checkCancellation()
+            let current = next
+            if index + 1 < budget {
+                next = step(current.reshaped(1, 1).asType(.int32))
+                asyncEval(next)
+            }
+            let token = current.item(Int.self)
             if token == config.eosTokenId { break }
             onToken(token)
-            ids = MLXArray([Int32(token)]).reshaped(1, 1)
         }
         if let timestampLayer = alignment?.timestampLayer, let boundaryLayer = alignment?.boundaryLayer,
            let timestampHead = wordTimestampHead[timestampLayer], let wordBoundaryHead,
