@@ -1668,6 +1668,105 @@ struct Qwen3ASRModuleSetupTests {
         let model = Qwen3ASRModel(Qwen3ASRConfig())
 
         #expect(model.defaultGenerationParameters.language == nil)
+        #expect(model.defaultGenerationParameters.chunkDuration == 60.0)
+    }
+
+    private func makeMinimalQwen3ASRTokenizerDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("qwen3-asr-tokenizer-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let pieces = ["<unk>", "language ", "None", "English", "hello"]
+        let specials = ["<|im_start|>", "<|im_end|>", "<|audio_start|>", "<|audio_end|>", "<|audio_pad|>", "<asr_text>"]
+        var vocabulary = Dictionary(uniqueKeysWithValues: pieces.enumerated().map { ($1, $0) })
+        var added: [[String: Any]] = []
+        for (index, token) in specials.enumerated() {
+            vocabulary[token] = 10 + index
+            added.append(["id": 10 + index, "content": token, "special": true])
+        }
+        try JSONSerialization.data(withJSONObject: [
+            "model": ["type": "BPE", "vocab": vocabulary, "merges": [], "unk_token": "<unk>"],
+            "added_tokens": added,
+        ]).write(to: directory.appendingPathComponent("tokenizer.json"))
+        try JSONSerialization.data(withJSONObject: ["tokenizer_class": "PreTrainedTokenizerFast", "unk_token": "<unk>"])
+            .write(to: directory.appendingPathComponent("tokenizer_config.json"))
+        return directory
+    }
+
+    @Test func qwen3ASRDefaultChunkDurationSplitsLongAudioAndBoundsKVCache() async throws {
+        let directory = try makeMinimalQwen3ASRTokenizerDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        MLXRandom.seed(0)
+        let model = Qwen3ASRModel(Qwen3ASRConfig(
+            audioConfig: Qwen3AudioEncoderConfig(
+                numMelBins: 16, encoderLayers: 1, encoderAttentionHeads: 2,
+                encoderFfnDim: 32, dModel: 16, outputDim: 16, downsampleHiddenSize: 4
+            ),
+            textConfig: Qwen3TextConfig(
+                vocabSize: 16, hiddenSize: 16, intermediateSize: 32, numHiddenLayers: 1,
+                numAttentionHeads: 2, numKeyValueHeads: 1, headDim: 8, tieWordEmbeddings: true
+            ),
+            audioTokenId: 14,
+            audioStartTokenId: 12,
+            audioEndTokenId: 13,
+            supportLanguages: ["English"]
+        ))
+        model.tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+
+        // 150 s at 16 kHz: 1 chunk under the old 1200 s default, 3 chunks under 60 s.
+        let durationSeconds = 150
+        let audio = MLXArray.zeros([model.sampleRate * durationSeconds])
+
+        let directOutput = model.generate(audio: audio, maxTokens: 1)
+        let segments = try #require(directOutput.segments)
+        #expect(segments.count == 3)
+        var previousEnd = 0.0
+        for segment in segments {
+            let start = try #require(segment["start"] as? Double)
+            let end = try #require(segment["end"] as? Double)
+            #expect(abs(start - previousEnd) < 1e-3)
+            #expect(end > start)
+            #expect(end - start <= 65.0)
+            previousEnd = end
+        }
+        #expect(abs(previousEnd - Double(durationSeconds)) < 1e-3)
+
+        let genericModel: any STTGenerationModel = model
+        let protocolOutput = genericModel.generate(audio: audio)
+        #expect(protocolOutput.segments?.count == 3)
+        #expect(protocolOutput.promptTokens == directOutput.promptTokens)
+
+        var directStreamResult: STTOutput?
+        for try await event in model.generateStream(audio: audio, maxTokens: 1) {
+            if case .result(let output) = event { directStreamResult = output }
+        }
+        #expect(directStreamResult?.promptTokens == directOutput.promptTokens)
+
+        var protocolStreamResult: STTOutput?
+        for try await event in genericModel.generateStream(audio: audio) {
+            if case .result(let output) = event { protocolStreamResult = output }
+        }
+        #expect(protocolStreamResult?.promptTokens == directOutput.promptTokens)
+
+        let singleChunkOutput = model.generate(audio: audio, maxTokens: 1, chunkDuration: 180.0)
+        #expect(singleChunkOutput.segments?.count == 1)
+        #expect(directOutput.promptTokens > singleChunkOutput.promptTokens)
+
+        func allocatedKVCacheBytes(audioTokens: Int) -> (offset: Int, bytes: Int) {
+            let promptIds = model.buildPrompt(numAudioTokens: audioTokens)
+            let cache = model.makeCache()
+            let total = promptIds.dim(1)
+            for start in stride(from: 0, to: total, by: 2048) {
+                let end = min(start + 2048, total)
+                let stepLogits = model.model(inputIds: promptIds[0..., start..<end], cache: cache)
+                eval(stepLogits)
+            }
+            let bytes = cache.flatMap { $0.innerState() }.reduce(0) { $0 + $1.nbytes }
+            return (cache[0].offset, bytes)
+        }
+        let defaultChunkKV = allocatedKVCacheBytes(audioTokens: Int(Qwen3ASRModel.defaultChunkDuration) * 13)
+        let twentyMinuteKV = allocatedKVCacheBytes(audioTokens: 1200 * 13)
+        #expect(twentyMinuteKV.offset > 19 * defaultChunkKV.offset)
+        #expect(twentyMinuteKV.bytes >= 15 * defaultChunkKV.bytes)
     }
 
     @Test func qwen3ASRNormalizesLanguageAliases() {

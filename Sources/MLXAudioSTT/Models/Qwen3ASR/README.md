@@ -74,3 +74,7 @@ for item in result.items {
     print("[\(item.startTime)s - \(item.endTime)s] \(item.text)")
 }
 ```
+
+## Long-Form Audio
+
+`generate` and `generateStream` split long recordings at low-energy boundaries into `60`-second chunks by default (`chunkDuration: 60.0`). Because the audio encoder emits ~13 tokens/s and the text decoder's fp16/bf16 KV cache scales linearly with prompt length independently of weight quantization, multi-minute chunks substantially increase peak KV memory and per-token attention bandwidth (e.g., ~91 MB active / ~117 MB step-allocated prompt KV for 60 s vs. ~1.8 GB for 1200 s on the 1.7B model). Pass `chunkDuration:` explicitly if your workload needs shorter or longer windows.
