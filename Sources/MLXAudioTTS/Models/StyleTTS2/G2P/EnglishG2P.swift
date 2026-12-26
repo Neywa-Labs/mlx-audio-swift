@@ -21,7 +21,7 @@ final class EnglishG2P {
       "''": String(UnicodeScalar(8221)!)      // Right double quotation mark
   ]
   
-  static let nonQuotePunctuations: Set<Character> = Set(punctuactions.filter { !"\"\"\"".contains($0) })
+  static let nonQuotePunctuations: Set<Character> = Set(punctuactions.filter { !"\"“”".contains($0) })
   static let vowels: Set<Character> = Set("AIOQWYaiuæɑɒɔəɛɜɪʊʌᵻ")
   static let consonants: Set<Character> = Set("bdfhjklmnpstvwzðŋɡɹɾʃʒʤʧθ")
   static let subTokenJunks: Set<Character> = Set("',-._''/")

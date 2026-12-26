@@ -68,4 +68,44 @@ struct EnglishHomographTests {
         // Read it.
         #expect(tense(tokens(("Read", .verb, " "), ("it", .pronoun, ""), (".", .sentenceTerminator, ""))) == "VB")
     }
+
+    @Test func tenseAcrossAClause() {
+        let it: (String, NLTag, String) = ("it", .pronoun, "")
+        let read: (String, NLTag, String) = ("read", .verb, " ")
+        // She opened the book and read it
+        #expect(tense(tokens(("She", .pronoun, " "), ("opened", .verb, " "), ("the", .determiner, " "), ("book", .noun, " "), ("and", .conjunction, " "), read, it)) == "VBD")
+        // I will wait while he read it
+        #expect(tense(tokens(("will", .verb, " "), ("wait", .verb, " "), ("while", .conjunction, " "), ("he", .pronoun, " "), read, it)) == "VBD")
+        // "He came, read it" is taken for an order.
+        #expect(tense(tokens(("He", .pronoun, " "), ("came", .verb, ""), (",", .punctuation, " "), read, it)) == "VB")
+        // ... to me, opened and read it
+        #expect(tense(tokens(("to", .particle, " "), ("me", .pronoun, " "), ("opened", .verb, " "), ("and", .conjunction, " "), read, it)) == "VBD")
+        // went to the window and read it
+        #expect(tense(tokens(("went", .verb, " "), ("to", .preposition, " "), ("the", .determiner, " "), ("window", .noun, " "), ("and", .conjunction, " "), read, it)) == "VBD")
+        // In May I read it
+        #expect(tense(tokens(("In", .preposition, " "), ("May", .noun, " "), ("I", .pronoun, " "), read, it)) == "VBD")
+        // (If you can) read it
+        #expect(tense(tokens(("(", .openParenthesis, ""), ("can", .verb, ""), (")", .closeParenthesis, " "), read, it)) == "VB")
+    }
+
+    @Test func tenseAfterHelperVerbs() {
+        #expect(tense(tokens(("did", .verb, ""), ("n't", .adverb, " "), ("read", .verb, ""))) == "VB")
+        #expect(tense(tokens(("sha", .noun, ""), ("n’t", .adverb, " "), ("read", .verb, ""))) == "VB")
+        #expect(tense(tokens(("I", .pronoun, ""), ("’ll", .verb, " "), ("read", .verb, ""))) == "VB")
+        #expect(tense(tokens(("had", .verb, " "), ("better", .adverb, " "), ("read", .verb, ""))) == "VB")
+        #expect(tense(tokens(("had", .verb, " "), ("him", .pronoun, " "), ("read", .verb, ""))) == "VB")
+        #expect(tense(tokens(("had", .verb, " "), ("read", .verb, ""))) == "VBN")
+        #expect(tense(tokens(("He", .pronoun, " "), ("has", .verb, " "), ("reread", .verb, ""))) == "VBN")
+        #expect(tense(tokens(("she", .pronoun, " "), ("wound", .verb, ""))) == "VBD")
+    }
+
+    @Test func readOnlyIsNotPast() {
+        #expect(tense(tokens(("is", .verb, " "), ("read", .verb, ""), ("-", .dash, ""), ("only", .adverb, ""))) == nil)
+        #expect(tense(tokens(("is", .verb, " "), ("read", .verb, ""), ("-", .dash, ""), ("aloud", .adverb, ""))) == "VBN")
+    }
+
+    @Test func quotesAreNotPauses() {
+        #expect(EnglishG2P.nonQuotePunctuations.isDisjoint(with: "\"“”"))
+        #expect(EnglishG2P.nonQuotePunctuations.contains("."))
+    }
 }
