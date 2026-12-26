@@ -319,6 +319,32 @@ final class EnglishG2P {
     }
   }
   
+  /// Says "St." before a name and "No." before a number in full, without a pause at their full stops.
+  static func expandAbbreviations(_ tokens: [MToken]) {
+    for index in tokens.indices.dropLast() where tokens[index].whitespace.isEmpty && tokens[index].phonemes == nil {
+      let dot = tokens[index + 1]
+      let next = index + 2 < tokens.count ? tokens[index + 2].text.first : nil
+      guard dot.text == "." else { continue }
+      if tokens[index].text == "St", next == nil || next?.isUppercase == true {
+        tokens[index].phonemes = "sənt"
+        tokens[index].`_`.rating = 4
+      } else if tokens[index].text == "No", next?.isNumber == true {
+        tokens[index].`_`.alias = "number"
+      } else {
+        continue
+      }
+      dot.phonemes = ""
+      dot.`_`.rating = 4
+    }
+  }
+
+  /// Whether the hyphen at `index` is inside a compound such as "well-known", which is said without a pause.
+  static func joinsWords(_ tokens: [MToken], at index: Int) -> Bool {
+    guard index > 0, index + 1 < tokens.count, tokens[index - 1].whitespace.isEmpty, tokens[index].whitespace.isEmpty
+    else { return false }
+    return tokens[index - 1].text.last?.isLetter == true && tokens[index + 1].text.first?.isLetter == true
+  }
+
   func retokenize(_ tokens: [MToken]) -> [Any] {
     var words: [Any] = []
     var currency: String? = nil
@@ -350,6 +376,8 @@ final class EnglishG2P {
           currency = token.text
           token.phonemes = ""
           token.`_`.rating = 4
+        } else if token.text == "-", Self.joinsWords(tokens, at: i) {
+          // Left without phonemes, so the compound is resolved as one word.
         } else if token.tag == .dash || (token.tag == .punctuation && token.text == "–") {
           token.phonemes = "—"
           token.`_`.rating = 3
@@ -406,6 +434,7 @@ final class EnglishG2P {
 
     var tokens = tokenize(preprocessedText: pre)
     tokens = foldLeft(tokens)
+    Self.expandAbbreviations(tokens)
     
     let words = retokenize(tokens)
     
