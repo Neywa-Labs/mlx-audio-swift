@@ -345,6 +345,10 @@ final class EnglishG2P {
     return tokens[index - 1].text.last?.isLetter == true && tokens[index + 1].text.first?.isLetter == true
   }
 
+  static func isKnown(_ token: MToken, by lexicon: Lexicon) -> Bool {
+    lexicon.transcribe(token, ctx: TokenContext()).0 != nil
+  }
+
   func retokenize(_ tokens: [MToken]) -> [Any] {
     var words: [Any] = []
     var currency: String? = nil
@@ -377,7 +381,12 @@ final class EnglishG2P {
           token.phonemes = ""
           token.`_`.rating = 4
         } else if token.text == "-", Self.joinsWords(tokens, at: i) {
-          // Left without phonemes, so the compound is resolved as one word.
+          // Without phonemes the compound is resolved as one word, which would send all of it to the
+          // fallback for a single unknown part, as in "Kokoro-based".
+          if !Self.isKnown(tokens[i - 1], by: lexicon) || !Self.isKnown(tokens[i + 1], by: lexicon) {
+            token.phonemes = ""
+            token.`_`.rating = 4
+          }
         } else if token.tag == .dash || (token.tag == .punctuation && token.text == "–") {
           token.phonemes = "—"
           token.`_`.rating = 3

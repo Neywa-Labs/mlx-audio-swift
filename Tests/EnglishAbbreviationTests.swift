@@ -25,6 +25,19 @@ struct EnglishAbbreviationTests {
         #expect(!EnglishG2P.joinsWords(range, at: 1))
     }
 
+    @Test func partsOfACompoundAreLookedUp() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("compounds-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"based": "bˈAst"}"#.utf8).write(to: dir.appendingPathComponent("us_gold.json"))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("us_silver.json"))
+        let lexicon = Lexicon(british: false, directory: dir)
+
+        let compound = tokens(("Kokoro", .noun, ""), ("-", .dash, ""), ("based", .verb, ""))
+        #expect(!EnglishG2P.isKnown(compound[0], by: lexicon))
+        #expect(EnglishG2P.isKnown(compound[2], by: lexicon))
+    }
+
     @Test func saintAndNumber() {
         let saint = tokens(("St", .noun, ""), (".", .sentenceTerminator, " "), ("Clair", .personalName, ""))
         EnglishG2P.expandAbbreviations(saint)
