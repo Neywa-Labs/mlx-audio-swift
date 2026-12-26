@@ -405,6 +405,7 @@ final class EnglishG2P {
     }
 
     var tokens = tokenize(preprocessedText: pre)
+    let tenses = VerbTense.tags(for: tokens)
     tokens = foldLeft(tokens)
     
     let words = retokenize(tokens)
@@ -413,7 +414,8 @@ final class EnglishG2P {
     for i in stride(from: words.count - 1, through: 0, by: -1) {
       if let w = words[i] as? MToken {
         if w.phonemes == nil {
-          let out = lexicon.transcribe(w, ctx: ctx)
+          let tense = tenses[w.tokenRange.lowerBound]
+          let out = lexicon.transcribe(w, ctx: TokenContext(futureVowel: ctx.futureVowel, futureTo: ctx.futureTo, tense: tense))
           w.phonemes = out.0
           w.`_`.rating = out.1
         }
