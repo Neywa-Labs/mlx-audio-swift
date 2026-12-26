@@ -268,9 +268,11 @@ final class Lexicon {
     }
     
     if let phonemeDict = phoneticString as? [String: String?] {
-      var t = getParentTag(tag, token: w)
+      var t = ctx?.tense ?? tag.map { pennTag(for: $0, token: w) }
       if let ctx = ctx, ctx.futureVowel == nil, phonemeDict["None"] != nil {
-        t = "XX"
+        t = "None"
+      } else if t == nil || phonemeDict[t!] == nil {
+        t = getParentTag(tag, token: w)
       }
       phoneticString = phonemeDict[t ?? "DEFAULT"] ?? phonemeDict["DEFAULT"] ?? nil
     }
