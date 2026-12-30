@@ -104,8 +104,8 @@ public final class VoxtralRealtimeStreamSession {
     private var encState: VoxtralRealtimeStreamEncoderState
     private var adapterBuf: MLXArray?
     private var decCache: [VoxtralRealtimeDecoderKVCache?]?
-    /// `evalPrediction` for the next position.
-    private var pendingPrediction: MLXArray?
+    /// Last emitted token, waiting for the adapter row at `decPos`.
+    private var lastToken: Int?
     private var decPos = 0
     private var promptLength = 0
     private var prefilled = false
@@ -141,6 +141,12 @@ public final class VoxtralRealtimeStreamSession {
     /// Buffered samples, conv-stem rows and adapter rows currently held. For tests.
     var retainedCounts: (samples: Int, convRows: Int, adapterRows: Int) {
         (pendingSamples.count, convRows?.shape[0] ?? 0, adapterBuf?.shape[0] ?? 0)
+    }
+
+    /// Positions in the first decoder layer's KV cache. For tests.
+    var decoderCacheTokens: Int {
+        guard let cache = decCache?.first.flatMap({ $0 }) else { return 0 }
+        return cache.positionOffset + cache.count
     }
 
     /// Ingest a chunk of 16 kHz mono samples; returns the text decoded by this call.
@@ -247,10 +253,12 @@ public final class VoxtralRealtimeStreamSession {
             if final { Memory.clearCache() }
             return Delta(text: "", tokenIds: [])
         }
-        prefillIfNeeded(adapter: adapter)
+        let firstPrediction = prefillIfNeeded(adapter: adapter)
         let delta = decode(
             adapter: adapter,
-            upTo: min(emitLimit, adapterRowsDropped + adapter.shape[0])
+            upTo: min(emitLimit, adapterRowsDropped + adapter.shape[0]),
+            final: final,
+            firstPrediction: firstPrediction
         )
 
         // Per-step clears re-allocate the working set cold 10x/s and defeat the
@@ -302,8 +310,8 @@ public final class VoxtralRealtimeStreamSession {
         if !arrays.isEmpty { MLX.eval(arrays) }
     }
 
-    private func prefillIfNeeded(adapter: MLXArray) {
-        guard !prefilled, adapter.shape[0] >= promptLength else { return }
+    private func prefillIfNeeded(adapter: MLXArray) -> MLXArray? {
+        guard !prefilled, adapter.shape[0] >= promptLength else { return nil }
         precondition(adapterRowsDropped == 0, "adapter rows were dropped before prefill")
 
         let nLeft = model.config.nLeftPadTokens
@@ -315,55 +323,68 @@ public final class VoxtralRealtimeStreamSession {
 
         let prefixEmbeds = adapter[0..<promptLength, 0...] + promptTextEmbeds
         let prefill = model.decoder(prefixEmbeds, startPos: 0, cache: nil)
-        pendingPrediction = model.evalPrediction(
-            model.decoder.logits(prefill.0[prefill.0.shape[0] - 1]), temperature: temperature
-        )
         decCache = prefill.1
         decPos = promptLength
         prefilled = true
+        return model.evalPrediction(
+            model.decoder.logits(prefill.0[prefill.0.shape[0] - 1]), temperature: temperature
+        )
     }
 
-    private func decode(adapter: MLXArray, upTo emitLimit: Int) -> Delta {
+    private func decode(
+        adapter: MLXArray,
+        upTo available: Int,
+        final: Bool,
+        firstPrediction: MLXArray?
+    ) -> Delta {
         guard prefilled else { return Delta(text: "", tokenIds: []) }
 
         let deltaStart = transcript.mark
         var newIds: [Int] = []
-        // Mirrors the offline `generate` loop exactly (append → check → pop trailing
-        // EOS) so the streamed token stream is identical at temperature 0.
-        while decPos < emitLimit {
-            guard let prediction = pendingPrediction else { break }
+
+        func emit(_ prediction: MLXArray) {
             let token = model.readToken(prediction, temperature: temperature)
             generated.append(token)
-            // Only a trailing EOS is left out of the text, as in `generated`.
             if token != model.config.eosTokenId {
                 transcript.append(model.streamingTokenBytes(token))
             }
-
             if token == model.config.eosTokenId || generated.count > maxTokens {
                 done = true
                 if generated.last == model.config.eosTokenId { generated.removeLast() }
-                break
+                lastToken = nil
+                return
             }
             newIds.append(token)
+            lastToken = token
+        }
 
-            let tokenEmbed = model.decoder.embedToken(tokenId: token)
-            let inputEmbed = decPos < adapterRowsDropped + adapter.shape[0]
-                ? adapter[decPos - adapterRowsDropped] + tokenEmbed
-                : tokenEmbed
+        if let firstPrediction {
+            guard !final || decPos < available else {
+                return Delta(text: "", tokenIds: [])
+            }
+            emit(firstPrediction)
+        }
+
+        // Offline `generate` stops feeding the decoder at `pos + 1 == nAudioTotal`.
+        // Before `finish()`, the right pad guarantees `nAudioTotal >= available + 12`.
+        let feedLimit = final ? max(0, available - 1) : available
+        while !done, decPos < feedLimit, let token = lastToken {
+            let inputEmbed = adapter[decPos - adapterRowsDropped]
+                + model.decoder.embedToken(tokenId: token)
             let next = model.decoder(
                 inputEmbed.expandedDimensions(axis: 0),
                 startPos: decPos,
                 cache: decCache
             )
             decCache = next.1
-            pendingPrediction = model.evalPrediction(
+            let prediction = model.evalPrediction(
                 model.decoder.logits(next.0[0]), temperature: temperature
             )
             decPos += 1
-            // Same cadence as the offline `generate` loop.
             if generated.count % 256 == 0 {
                 Memory.clearCache()
             }
+            emit(prediction)
         }
 
         return Delta(text: transcript.delta(since: deltaStart), tokenIds: newIds)

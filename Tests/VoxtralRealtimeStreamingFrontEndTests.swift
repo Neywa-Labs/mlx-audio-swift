@@ -477,20 +477,100 @@ struct VoxtralRealtimeStreamingFrontEndTests {
         #expect(session.tokens.count == offline.generationTokens)
     }
 
+    /// Each 80 ms step emits its token on that same call, and `finish()` skips the
+    /// unused decoder pass on the last adapter row.
+    @Test func streamEmitsInSameStepAndSkipsFinalDecoderPass() throws {
+        let fixtureDir = try Self.makeRandomFixture(
+            transcriptionDelayMs: 80, encoderLayers: 1, decoderLayers: 1,
+            eosTokenId: 99, nLeftPadTokens: 4
+        )
+        defer { try? FileManager.default.removeItem(at: fixtureDir) }
+
+        let model = try VoxtralRealtimeModel.fromDirectory(fixtureDir)
+        let chunkCount = 10
+        let samples = Self.sweep(chunkCount * Self.samplesPerToken)
+        let (_, nAudioTotal, promptLength) = model.encodeAudio(
+            audio: MLXArray(samples), transcriptionDelayMs: 80
+        )
+
+        // nLeft = 4, nDelay = 1 ⇒ promptLength = 6; chunk 2 reaches 6 frozen rows and prefills.
+        let session = model.makeStreamSession(maxTokens: 64, transcriptionDelayMs: 80)
+        for idx in 0..<chunkCount {
+            let start = idx * Self.samplesPerToken
+            let delta = session.step(Array(samples[start..<(start + Self.samplesPerToken)]))
+            if idx < 2 {
+                #expect(delta.tokenIds.isEmpty)
+                #expect(session.decoderCacheTokens == 0)
+            } else {
+                #expect(delta.tokenIds.count == 1)
+                #expect(session.decoderCacheTokens == promptLength + idx - 2)
+            }
+        }
+        _ = session.finish()
+
+        let params = STTGenerateParameters(maxTokens: 64, temperature: 0.0)
+        let offline = model.generate(audio: MLXArray(samples), generationParameters: params)
+        #expect(session.text == offline.text)
+        #expect(session.tokens.count == offline.generationTokens)
+        #expect(session.decoderCacheTokens == nAudioTotal - 1)
+
+        #expect(session.finish().tokenIds.isEmpty)
+        #expect(session.decoderCacheTokens == nAudioTotal - 1)
+
+        let irregular = model.makeStreamSession(maxTokens: 64, transcriptionDelayMs: 80)
+        for chunk in Self.chunked(samples) { _ = irregular.step(chunk) }
+        _ = irregular.finish()
+        #expect(irregular.tokens == session.tokens)
+        #expect(irregular.decoderCacheTokens == nAudioTotal - 1)
+    }
+
+    /// EOS predicted at prefill finishes the session in that same `step()` call.
+    @Test func streamStopsOnEOSInSameStep() throws {
+        let fixtureDir = try Self.makeRandomFixture(
+            transcriptionDelayMs: 80, decoderLayers: 1, eosTokenId: 0, nLeftPadTokens: 4
+        )
+        defer { try? FileManager.default.removeItem(at: fixtureDir) }
+
+        let model = try VoxtralRealtimeModel.fromDirectory(fixtureDir)
+        // Zero tied embeddings make every logit 0, so argmax is always EOS (0).
+        try model.update(
+            parameters: ModuleParameters.unflattened([
+                "decoder.tok_embeddings.weight": MLXArray.zeros([8, 16], type: Float.self)
+            ]),
+            verify: .noUnusedKeys
+        )
+
+        let samples = [Float](repeating: 0, count: 4 * Self.samplesPerToken)
+        let session = model.makeStreamSession(maxTokens: 16, transcriptionDelayMs: 80)
+        for idx in 0..<4 {
+            let start = idx * Self.samplesPerToken
+            let delta = session.step(Array(samples[start..<(start + Self.samplesPerToken)]))
+            #expect(delta.tokenIds.isEmpty)
+            #expect(session.isFinished == (idx >= 2))
+            #expect(session.decoderCacheTokens == (idx >= 2 ? 6 : 0))
+        }
+        _ = session.finish()
+        #expect(session.tokens.isEmpty)
+        #expect(session.decoderCacheTokens == 6)
+    }
+
     /// Like `VoxtralRealtimeSTTTests.makeEOSFixture`, but with seeded random
     /// weights so the decoded tokens actually depend on the conv-stem rows.
-    /// `encoderLayers` may be 0 (front end only) or 1 (exercises the encoder
-    /// transformer + sliding-window cache path too). An `eosTokenId` outside the
-    /// 8-token vocabulary keeps the decoder from ever ending the stream. `vocabBytes`
-    /// replaces the default "a" to "h" vocabulary and must also have 8 entries.
+    /// `encoderLayers` and `decoderLayers` may be 0 or 1. An `eosTokenId` outside
+    /// the 8-token vocabulary keeps the decoder from ever ending the stream.
+    /// `vocabBytes` replaces the default "a" to "h" vocabulary and must also have
+    /// 8 entries.
     private static func makeRandomFixture(
         transcriptionDelayMs: Int = 0,
         encoderLayers: Int = 0,
+        decoderLayers: Int = 0,
         eosTokenId: Int = 0,
+        nLeftPadTokens: Int = 1,
         vocabBytes: [[UInt8]] = (0..<8).map { [UInt8(ascii: "a") + UInt8($0)] }
     ) throws -> URL {
         precondition(vocabBytes.count == 8)
         precondition((0...1).contains(encoderLayers))
+        precondition((0...1).contains(decoderLayers))
         let fixtureDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("voxtral-random-fixture-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
@@ -504,7 +584,7 @@ struct VoxtralRealtimeStreamingFrontEndTests {
             "sliding_window": 64, "causal": true, "use_biases": true, "downsample_factor": 4
           },
           "decoder": {
-            "dim": 16, "n_layers": 0, "n_heads": 2, "n_kv_heads": 2, "head_dim": 8,
+            "dim": 16, "n_layers": \(decoderLayers), "n_heads": 2, "n_kv_heads": 2, "head_dim": 8,
             "hidden_dim": 32, "vocab_size": 8, "norm_eps": 1e-5, "rope_theta": 1000000,
             "sliding_window": 64, "tied_embeddings": true,
             "ada_rms_norm_t_cond": false, "ada_rms_norm_t_cond_dim": 4
@@ -514,7 +594,7 @@ struct VoxtralRealtimeStreamingFrontEndTests {
             "hop_length": 160, "window_size": 400, "global_log_mel_max": 1.5
           },
           "transcription_delay_ms": \(transcriptionDelayMs), "bos_token_id": 1, "eos_token_id": \(eosTokenId),
-          "streaming_pad_token_id": 2, "n_left_pad_tokens": 1
+          "streaming_pad_token_id": 2, "n_left_pad_tokens": \(nLeftPadTokens)
         }
         """
         try configJSON.write(
@@ -560,6 +640,18 @@ struct VoxtralRealtimeStreamingFrontEndTests {
                 weights["\(layer).feed_forward_w3.weight"] = MLXRandom.normal([32, 16]) * 0.2
                 weights["\(layer).feed_forward_w2.weight"] = MLXRandom.normal([16, 32]) * 0.2
                 weights["\(layer).feed_forward_w2.bias"] = MLXRandom.normal([16]) * 0.1
+            }
+            if decoderLayers == 1 {
+                let layer = "decoder.layers.0"
+                weights["\(layer).attention_norm.weight"] = MLXArray.ones([16], type: Float.self)
+                weights["\(layer).attention.wq.weight"] = MLXRandom.normal([16, 16]) * 0.2
+                weights["\(layer).attention.wk.weight"] = MLXRandom.normal([16, 16]) * 0.2
+                weights["\(layer).attention.wv.weight"] = MLXRandom.normal([16, 16]) * 0.2
+                weights["\(layer).attention.wo.weight"] = MLXRandom.normal([16, 16]) * 0.2
+                weights["\(layer).ffn_norm.weight"] = MLXArray.ones([16], type: Float.self)
+                weights["\(layer).feed_forward_w1.weight"] = MLXRandom.normal([32, 16]) * 0.2
+                weights["\(layer).feed_forward_w3.weight"] = MLXRandom.normal([32, 16]) * 0.2
+                weights["\(layer).feed_forward_w2.weight"] = MLXRandom.normal([16, 32]) * 0.2
             }
             try MLX.save(arrays: weights, url: fixtureDir.appendingPathComponent("model.safetensors"))
         }
