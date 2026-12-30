@@ -60,6 +60,14 @@ public final class CanaryTokenizer {
         [config.startOfContextId, config.startOfTranscriptId, config.emotionUndefinedId]
     }
 
+    func buildPromptTokens(config: CanaryConfig, sourceLanguage: String, task: String) -> [Int] {
+        buildPromptTokens(
+            config: config,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: task == "translate" ? "en" : sourceLanguage
+        )
+    }
+
     public func buildPromptTokens(
         config: CanaryConfig,
         sourceLanguage: String,
@@ -437,7 +445,7 @@ public final class CanaryModel: Module, STTGenerationModel {
         let promptTokens = tokenizer?.buildPromptTokens(
             config: config,
             sourceLanguage: language,
-            targetLanguage: language
+            task: generationParameters.task
         ) ?? CanaryTokenizer.defaultPromptTokens(config: config)
         let eosTokenId = tokenizer?.eosTokenId(config: config) ?? config.endOfTextId
 

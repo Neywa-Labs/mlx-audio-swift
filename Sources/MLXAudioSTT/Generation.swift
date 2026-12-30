@@ -40,8 +40,9 @@ public struct STTGenerateParameters: Sendable {
     public let kvGroupSize: Int
     /// Cache offset that must be exceeded before the KV cache is quantized.
     public let quantizedKVStart: Int
-    /// "transcribe" or "translate". Whisper translates into English; Nemotron
-    /// Transcribe uses `language` as the target language for translation.
+    /// "transcribe" or "translate". Whisper and Canary translate to English.
+    /// For Canary, set `language` to the source language (defaults to English).
+    /// Nemotron Transcribe uses `language` as the target language for translation.
     public let task: String
 
     public init(

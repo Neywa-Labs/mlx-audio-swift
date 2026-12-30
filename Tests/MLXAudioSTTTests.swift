@@ -1010,6 +1010,7 @@ struct CanarySTTTests {
         <|emo:undefined|> 12
         <|en|> 13
         <|de|> 14
+        <|pt|> 6
         <|pnc|> 15
         <|noitn|> 16
         <|notimestamp|> 17
@@ -1019,12 +1020,17 @@ struct CanarySTTTests {
         """
         try tokens.write(to: dir.appendingPathComponent("tokens.txt"), atomically: true, encoding: .utf8)
 
-        let config = CanaryConfig(supportedLanguages: ["en", "de"])
+        let config = CanaryConfig(supportedLanguages: ["en", "de", "pt"])
         let loadedTokenizer = try CanaryTokenizer.fromModelDirectory(dir, config: config)
         let tokenizer = try #require(loadedTokenizer)
         let prompt = tokenizer.buildPromptTokens(config: config, sourceLanguage: "en", targetLanguage: "de")
 
         #expect(prompt == [10, 11, 12, 13, 14, 15, 16, 17, 18])
+        let source = config.languageCode(for: "pt-PT")
+        let transcribe = tokenizer.buildPromptTokens(config: config, sourceLanguage: source, task: "transcribe")
+        let translate = tokenizer.buildPromptTokens(config: config, sourceLanguage: source, task: "translate")
+        #expect(transcribe == [10, 11, 12, 6, 6, 15, 16, 17, 18])
+        #expect(translate == [10, 11, 12, 6, 13, 15, 16, 17, 18])
         #expect(tokenizer.eosTokenId(config: config) == 19)
         #expect(tokenizer.decode([5]) == "Hallo")
     }

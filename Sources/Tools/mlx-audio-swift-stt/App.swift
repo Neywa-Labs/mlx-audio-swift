@@ -263,7 +263,8 @@ private struct Options {
               --verbose                     Verbose logging
               --max-tokens <int>            Max generated tokens. Default: 2048
               --language <code|name>        Optional language hint. Omit to allow model autodetect when supported
-              --task <transcribe|translate> Translate into English instead (Whisper only). Default: transcribe
+              --task <transcribe|translate> Translate into English (Whisper and Canary). Default: transcribe
+                                            For Canary, set --language to the source language (default: en).
               --chunk-duration <float>      Chunk duration seconds. Default: 30.0
               --frame-threshold <int>       Accepted for compatibility (currently unused). Default: 25
               --stream                      Stream token output while generating
